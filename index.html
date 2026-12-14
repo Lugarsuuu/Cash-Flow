@@ -363,6 +363,18 @@
                         </div>
                     </div>
 
+                    <!-- Kotak Preview Link Publik yang Siap Dibagikan -->
+                    <div class="bg-white p-3 rounded-xl border border-emerald-200/80 space-y-1.5">
+                        <div class="flex items-center justify-between">
+                            <label for="modal-share-url-input" class="text-[11px] font-semibold text-slate-600">Link Publik (Siap Buka di Browser / Kirim ke WhatsApp):</label>
+                            <a id="modal-open-newtab-link" href="#" target="_blank" rel="noopener" class="text-[11px] font-semibold text-emerald-700 hover:underline flex items-center gap-1">
+                                <span>Tes Buka Link</span>
+                                <i data-lucide="external-link" class="w-3 h-3"></i>
+                            </a>
+                        </div>
+                        <input type="text" id="modal-share-url-input" readonly class="w-full px-3 py-2 rounded-lg bg-slate-50 border border-slate-200 text-[11px] font-mono text-slate-700 select-all outline-none">
+                    </div>
+
                     <!-- Pengaturan Hak Akses Pengunjung (Khusus Pemilik Ruang) -->
                     <div id="owner-permission-box" class="pt-2 border-t border-emerald-200/70 flex flex-wrap items-center justify-between gap-2">
                         <div>
@@ -401,6 +413,28 @@
                         <span>Aktifkan Mode Online Sekarang</span>
                     </button>
                 </form>
+
+                <!-- Opsi Tambahan: Konfigurasi Cloud Mandiri (Untuk GitHub Pages / Hosting Sendiri) -->
+                <details class="p-3.5 rounded-2xl bg-slate-50 border border-slate-200/80 text-xs">
+                    <summary class="font-semibold text-slate-700 cursor-pointer select-none flex items-center justify-between">
+                        <span>Pengaturan Server Cloud Mandiri (Opsional untuk GitHub Pages)</span>
+                        <span class="text-[11px] text-brand-600">Atur &darr;</span>
+                    </summary>
+                    <div class="mt-3 space-y-2.5 pt-2.5 border-t border-slate-200">
+                        <p class="text-[11px] text-slate-500 leading-relaxed">
+                            Secara default, <strong>Link Publik Mode Online</strong> sudah langsung bisa dibuka oleh orang lain di GitHub Pages (data otomatis tersemat di dalam tautan). Jika Anda ingin pembaruan otomatis tanpa kirim ulang link, tempel JSON konfigurasi Firebase Web App Anda di bawah ini:
+                        </p>
+                        <textarea id="custom-firebase-config-input" rows="3" placeholder='{"apiKey":"...","authDomain":"...","projectId":"..."}' class="w-full p-2.5 rounded-xl border border-slate-300 font-mono text-[11px] bg-white focus:ring-2 focus:ring-brand-500 outline-none"></textarea>
+                        <div class="flex items-center justify-end gap-2">
+                            <button type="button" id="reset-custom-firebase-btn" class="px-3 py-1.5 rounded-lg bg-slate-200 hover:bg-slate-300 text-slate-700 text-[11px] font-semibold transition">
+                                Reset
+                            </button>
+                            <button type="button" id="save-custom-firebase-btn" class="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-semibold transition">
+                                Simpan & Hubungkan Cloud
+                            </button>
+                        </div>
+                    </div>
+                </details>
             </div>
 
             <!-- Panel 2: Buka / Gabung Ruang Kas Orang Lain -->
@@ -862,284 +896,193 @@
         const appId = typeof __app_id !== 'undefined' ? __app_id : 'kasku-default-app';
         const LOCAL_STORAGE_KEY = `kasku_backup_${appId}`;
         const RECENT_ROOMS_KEY = `kasku_recent_rooms_${appId}`;
+        const CUSTOM_FIREBASE_KEY = `kasku_custom_fb_${appId}`;
+        const LOCAL_ROOMS_PREFIX = `kasku_room_data_${appId}_`;
 
         // State Aplikasi & Database Cloud
         let db = null;
         let auth = null;
         let currentUser = null;
+        let isCloudConnected = false;
 
         let transactions = [];
         let categories = JSON.parse(JSON.stringify(DEFAULT_CATEGORIES));
         let settings = { sheetUrl: '', webhookUrl: '' };
 
         // State Mode Online (Buku Kas Bersama)
-        let activeRoom = null; // { code, name, ownerId, permission }
+        let activeRoom = null; // { code, name, ownerId, permission, isPortable }
         let recentRooms = [];
         let unsubPrivateTx = null;
         let unsubPrivateSettings = null;
         let unsubRoomDoc = null;
         let unsubRoomTx = null;
 
-        // State UI
-        let activeCategoryTab = 'masuk';
-        let chartMode = 'bar';
-        let cashflowChart = null;
-        let confirmCallback = null;
-
         // ==========================================
-        // 1. FUNGSI UTILITAS FORMAT & ANTARMUKA
+        // 1. PORTABLE LINK & ROOM HELPERS
         // ==========================================
-        function formatRupiah(amount) {
-            const num = Number(amount) || 0;
-            const prefix = num < 0 ? '-Rp ' : 'Rp ';
-            return prefix + Math.abs(Math.round(num)).toLocaleString('id-ID');
-        }
-
-        function formatNumberInput(val) {
-            const digits = String(val || '').replace(/\D/g, '');
-            if (!digits) return '';
-            return Number(digits).toLocaleString('id-ID');
-        }
-
-        function parseFormattedNumber(val) {
-            if (typeof val === 'number') return Math.max(0, Math.round(val));
-            const digits = String(val || '').replace(/\D/g, '');
-            return digits ? parseInt(digits, 10) : 0;
-        }
-
-        function getTodayISO() {
-            const now = new Date();
-            const offset = now.getTimezoneOffset() * 60000;
-            return new Date(now.getTime() - offset).toISOString().split('T')[0];
-        }
-
-        function formatDateID(isoDate) {
-            if (!isoDate) return '-';
-            const parts = String(isoDate).split('-');
-            if (parts.length !== 3) return isoDate;
-            const months = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
-            const mIdx = parseInt(parts[1], 10) - 1;
-            return `${parts[2]} ${months[mIdx] || parts[1]} ${parts[0]}`;
-        }
-
-        function escapeHTML(str) {
-            return String(str ?? '')
-                .replace(/&/g, '&amp;')
-                .replace(/</g, '&lt;')
-                .replace(/>/g, '&gt;')
-                .replace(/"/g, '&quot;')
-                .replace(/'/g, '&#039;');
-        }
-
-        function updateSyncStatus(status, text) {
-            const badge = document.getElementById('cloud-sync-badge');
-            const dot = document.getElementById('cloud-sync-dot');
-            const label = document.getElementById('cloud-sync-text');
-            if (!badge || !dot || !label) return;
-
-            label.textContent = text;
-            if (status === 'synced') {
-                badge.className = 'inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200/80';
-                dot.className = 'w-1.5 h-1.5 rounded-full bg-emerald-500';
-            } else if (status === 'syncing') {
-                badge.className = 'inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-amber-50 text-amber-700 border border-amber-200/80';
-                dot.className = 'w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse';
-            } else {
-                badge.className = 'inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-rose-50 text-rose-700 border border-rose-200/80';
-                dot.className = 'w-1.5 h-1.5 rounded-full bg-rose-500';
-            }
-        }
-
-        function showToast(message, type = 'success') {
-            const container = document.getElementById('toast-container');
-            if (!container) return;
-
-            const toast = document.createElement('div');
-            const colors = {
-                success: 'bg-slate-900 text-white border-slate-700',
-                error: 'bg-rose-600 text-white border-rose-500',
-                info: 'bg-brand-600 text-white border-brand-500'
-            };
-            const iconName = type === 'error' ? 'alert-circle' : (type === 'info' ? 'info' : 'check-circle-2');
-
-            toast.className = `pointer-events-auto flex items-center gap-2.5 px-4 py-3 rounded-xl shadow-lg border text-xs sm:text-sm font-medium transition-all duration-300 transform translate-y-2 opacity-0 ${colors[type] || colors.success}`;
-            toast.innerHTML = `
-                <i data-lucide="${iconName}" class="w-4 h-4 shrink-0"></i>
-                <span class="leading-snug">${escapeHTML(message)}</span>
-            `;
-
-            container.appendChild(toast);
-            if (window.lucide) {
-                lucide.createIcons({ nodes: [toast] });
-            }
-
-            requestAnimationFrame(() => {
-                toast.classList.remove('translate-y-2', 'opacity-0');
-            });
-
-            setTimeout(() => {
-                toast.classList.add('translate-y-2', 'opacity-0');
-                setTimeout(() => toast.remove(), 300);
-            }, 3500);
-        }
-
-        function openConfirmModal(title, message, onConfirm) {
-            document.getElementById('confirm-title').textContent = title;
-            document.getElementById('confirm-message').textContent = message;
-            confirmCallback = onConfirm;
-            const modal = document.getElementById('confirm-modal');
-            modal.classList.remove('hidden');
-            modal.classList.add('flex');
-        }
-
-        function closeConfirmModal() {
-            const modal = document.getElementById('confirm-modal');
-            modal.classList.add('hidden');
-            modal.classList.remove('flex');
-            confirmCallback = null;
-        }
-
-        function copyToClipboard(text, successMsg) {
-            const ta = document.createElement('textarea');
-            ta.value = text;
-            ta.style.position = 'fixed';
-            ta.style.left = '-9999px';
-            ta.style.top = '0';
-            document.body.appendChild(ta);
-            ta.focus();
-            ta.select();
-            try {
-                document.execCommand('copy');
-                showToast(successMsg);
-            } catch (err) {
-                showToast('Gagal menyalin ke clipboard.', 'error');
-            } finally {
-                document.body.removeChild(ta);
-            }
-        }
-
-        function generateRoomCode() {
-            const num = Math.floor(100000 + Math.random() * 900000);
-            return `KAS-${num}`;
-        }
-
         function getRoomShareUrl(code) {
             try {
-                const url = new URL(window.location.href);
+                const baseUrl = `${window.location.origin}${window.location.pathname}`;
+                const url = new URL(baseUrl);
                 url.searchParams.set('room', code);
+
+                // Jika berjalan tanpa Cloud Server (misal di GitHub Pages tanpa Firebase),
+                // sematkan paket data terkompresi di query parameter (?d=...) agar aman saat dikirim via WhatsApp/chat
+                if (!isCloudConnected && activeRoom) {
+                    let txSlice = transactions.slice(-120);
+                    let encoded = '';
+                    while (txSlice.length >= 0) {
+                        const payload = {
+                            c: activeRoom.code,
+                            n: activeRoom.name,
+                            p: activeRoom.permission || 'readonly',
+                            cat: categories,
+                            tx: txSlice.map(t => ({
+                                i: t.id,
+                                t: t.type === 'income' ? 1 : 0,
+                                a: Number(t.amount) || 0,
+                                d: t.date,
+                                c: t.category,
+                                m: t.method || 'Tunai',
+                                n: t.note,
+                                ts: t.createdAt || Date.now()
+                            }))
+                        };
+                        encoded = encodePortablePayload(payload);
+                        if (encoded.length <= 5500 || txSlice.length === 0) break;
+                        txSlice = txSlice.slice(Math.ceil(txSlice.length * 0.25));
+                    }
+                    if (encoded) {
+                        url.searchParams.set('d', encoded);
+                    }
+                }
                 return url.toString();
             } catch (e) {
                 return `${window.location.origin}${window.location.pathname}?room=${encodeURIComponent(code)}`;
             }
         }
 
-        function canEditCurrentBook() {
-            if (!activeRoom) return true;
-            if (currentUser && activeRoom.ownerId === currentUser.uid) return true;
-            return activeRoom.permission === 'collab';
+        function encodePortablePayload(obj) {
+            try {
+                const jsonStr = JSON.stringify(obj);
+                const bytes = new TextEncoder().encode(jsonStr);
+                let binStr = '';
+                for (let i = 0; i < bytes.length; i++) {
+                    binStr += String.fromCharCode(bytes[i]);
+                }
+                return btoa(binStr).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+            } catch (e) {
+                return '';
+            }
         }
 
-        // ==========================================
-        // 2. PENYIMPANAN LOKAL & DATABASE CLOUD
-        // ==========================================
-        function saveLocalBackup() {
-            if (activeRoom) return; // Jangan timpa data pribadi dengan data ruang bersama
+        function decodePortablePayload(encoded) {
             try {
-                localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify({
-                    transactions,
+                let b64 = String(encoded || '').replace(/-/g, '+').replace(/_/g, '/');
+                while (b64.length % 4) b64 += '=';
+                const binStr = atob(b64);
+                const bytes = new Uint8Array(binStr.length);
+                for (let i = 0; i < binStr.length; i++) {
+                    bytes[i] = binStr.charCodeAt(i);
+                }
+                const jsonStr = new TextDecoder().decode(bytes);
+                return JSON.parse(jsonStr);
+            } catch (e) {
+                return null;
+            }
+        }
+
+        function saveLocalRoomSnapshot() {
+            if (!activeRoom || isCloudConnected) return;
+            try {
+                localStorage.setItem(`${LOCAL_ROOMS_PREFIX}${activeRoom.code}`, JSON.stringify({
+                    room: activeRoom,
                     categories,
-                    settings
+                    transactions
                 }));
             } catch (e) {
                 // Abaikan jika storage penuh
             }
         }
 
-        function loadLocalBackup() {
+        function loadLocalRoomSnapshot(code) {
             try {
-                const raw = localStorage.getItem(LOCAL_STORAGE_KEY);
-                if (raw) {
-                    const parsed = JSON.parse(raw);
-                    if (Array.isArray(parsed.transactions)) transactions = parsed.transactions;
-                    if (parsed.categories && parsed.categories.masuk && parsed.categories.keluar) {
-                        categories = parsed.categories;
-                    }
-                    if (parsed.settings) {
-                        settings = { ...settings, ...parsed.settings };
-                    }
-                }
+                const raw = localStorage.getItem(`${LOCAL_ROOMS_PREFIX}${code}`);
+                return raw ? JSON.parse(raw) : null;
             } catch (e) {
-                // Abaikan error parsing
-            }
-
-            try {
-                const rawRooms = localStorage.getItem(RECENT_ROOMS_KEY);
-                if (rawRooms) {
-                    const parsedRooms = JSON.parse(rawRooms);
-                    if (Array.isArray(parsedRooms)) recentRooms = parsedRooms;
-                }
-            } catch (e) {
-                recentRooms = [];
+                return null;
             }
         }
 
-        function saveRecentRoom(roomObj) {
-            if (!roomObj || !roomObj.code) return;
-            recentRooms = recentRooms.filter(r => r.code !== roomObj.code);
-            recentRooms.unshift({
-                code: roomObj.code,
-                name: roomObj.name || roomObj.code,
-                updatedAt: Date.now()
-            });
-            recentRooms = recentRooms.slice(0, 6);
+        function getLocalDeviceId() {
+            const key = `kasku_device_id_${appId}`;
             try {
-                localStorage.setItem(RECENT_ROOMS_KEY, JSON.stringify(recentRooms));
+                let id = localStorage.getItem(key);
+                if (!id) {
+                    id = `dev_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+                    localStorage.setItem(key, id);
+                }
+                return id;
             } catch (e) {
-                // Abaikan
+                return 'dev_local_user';
             }
-            renderRecentRooms();
         }
 
-        function renderRecentRooms() {
-            const section = document.getElementById('recent-rooms-section');
-            const list = document.getElementById('recent-rooms-list');
-            if (!section || !list) return;
+        function canEditCurrentBook() {
+            if (!activeRoom) return true;
+            const myId = currentUser ? currentUser.uid : getLocalDeviceId();
+            if (activeRoom.ownerId === myId) return true;
+            return activeRoom.permission === 'collab';
+        }
 
-            if (recentRooms.length === 0) {
-                section.classList.add('hidden');
+        // ==========================================
+        // 2. INISIALISASI DATABASE CLOUD & CRUD
+        // ==========================================
+        async function initCloudDatabase() {
+            let firebaseConfig = null;
+
+            // 1. Cek konfigurasi bawaan environment
+            if (typeof __firebase_config !== 'undefined' && __firebase_config) {
+                try {
+                    firebaseConfig = JSON.parse(__firebase_config);
+                } catch (e) {
+                    firebaseConfig = null;
+                }
+            }
+
+            // 2. Jika di hosting eksternal (GitHub Pages), cek konfigurasi kustom user
+            if (!firebaseConfig) {
+                try {
+                    const savedCustomFb = localStorage.getItem(CUSTOM_FIREBASE_KEY);
+                    if (savedCustomFb) {
+                        firebaseConfig = JSON.parse(savedCustomFb);
+                        const fbInput = document.getElementById('custom-firebase-config-input');
+                        if (fbInput) fbInput.value = savedCustomFb;
+                    }
+                } catch (e) {
+                    firebaseConfig = null;
+                }
+            }
+
+            // Cek parameter URL ?room=..., ?d=..., atau #data=... sejak awal
+            const urlParams = new URLSearchParams(window.location.search);
+            const sharedRoomCode = urlParams.get('room');
+            const sharedQueryData = urlParams.get('d');
+            const hashStr = window.location.hash || '';
+            const hasPortableData = Boolean(sharedQueryData) || hashStr.includes('data=');
+
+            if (!firebaseConfig || !firebaseConfig.projectId) {
+                isCloudConnected = false;
+                updateSyncStatus('synced', 'Mode Lokal & Portable Link');
+                document.getElementById('cloud-user-id-display').textContent = `ID Perangkat: ${getLocalDeviceId()}`;
+
+                if (sharedRoomCode || hasPortableData) {
+                    await joinOnlineRoom(window.location.href, true);
+                }
                 return;
             }
 
-            section.classList.remove('hidden');
-            list.innerHTML = recentRooms.map(r => `
-                <div class="flex items-center justify-between px-3.5 py-2.5 hover:bg-slate-50 transition">
-                    <div>
-                        <p class="text-xs font-bold text-slate-800">${escapeHTML(r.name)}</p>
-                        <p class="text-[11px] font-mono text-slate-500">${escapeHTML(r.code)}</p>
-                    </div>
-                    <button type="button" data-join-code="${escapeHTML(r.code)}" class="quick-join-room-btn px-3 py-1.5 rounded-lg bg-brand-50 hover:bg-brand-100 text-brand-700 text-xs font-semibold transition">
-                        Buka
-                    </button>
-                </div>
-            `).join('');
-
-            list.querySelectorAll('.quick-join-room-btn').forEach(btn => {
-                btn.addEventListener('click', () => {
-                    const code = btn.getAttribute('data-join-code');
-                    if (code) joinOnlineRoom(code);
-                });
-            });
-        }
-
-        async function initCloudDatabase() {
             try {
-                if (typeof __firebase_config === 'undefined' || !__firebase_config) {
-                    updateSyncStatus('synced', 'Mode Lokal (Offline Ready)');
-                    document.getElementById('cloud-user-id-display').textContent = 'ID Akun: Lokal Browser';
-                    return;
-                }
-
-                const firebaseConfig = JSON.parse(__firebase_config);
                 const app = initializeApp(firebaseConfig);
                 auth = getAuth(app);
                 db = getFirestore(app);
@@ -1155,106 +1098,33 @@
                     throw new Error('Autentikasi pengguna gagal.');
                 }
 
+                isCloudConnected = true;
                 const userId = currentUser.uid;
                 document.getElementById('cloud-user-id-display').textContent = `ID Akun: ${userId}`;
                 updateSyncStatus('synced', 'Tersimpan Otomatis di Cloud');
 
-                // Cek apakah ada parameter ?room=KAS-XXXXXX di URL
-                const urlParams = new URLSearchParams(window.location.search);
-                const sharedRoomCode = urlParams.get('room');
                 if (sharedRoomCode && sharedRoomCode.trim()) {
-                    await joinOnlineRoom(sharedRoomCode.trim().toUpperCase(), true);
+                    await joinOnlineRoom(window.location.href, true);
                 } else {
                     subscribePrivateData(userId);
                 }
             } catch (error) {
                 console.error('Cloud init error:', error);
-                updateSyncStatus('error', 'Mode Lokal (Cloud Terputus)');
-                document.getElementById('cloud-user-id-display').textContent = 'ID Akun: Mode Lokal';
-            }
-        }
-
-        function cleanupSubscriptions() {
-            if (unsubPrivateTx) {
-                unsubPrivateTx();
-                unsubPrivateTx = null;
-            }
-            if (unsubPrivateSettings) {
-                unsubPrivateSettings();
-                unsubPrivateSettings = null;
-            }
-            if (unsubRoomDoc) {
-                unsubRoomDoc();
-                unsubRoomDoc = null;
-            }
-            if (unsubRoomTx) {
-                unsubRoomTx();
-                unsubRoomTx = null;
-            }
-        }
-
-        function subscribePrivateData(userId) {
-            if (!db || !userId) return;
-            cleanupSubscriptions();
-            updateSyncStatus('syncing', 'Memuat Data Pribadi...');
-
-            const settingsRef = doc(db, 'artifacts', appId, 'users', userId, 'settings', 'main');
-            unsubPrivateSettings = onSnapshot(settingsRef, (snap) => {
-                if (snap.exists()) {
-                    const data = snap.data();
-                    if (data.categories && data.categories.masuk && data.categories.keluar) {
-                        categories = data.categories;
-                    }
-                    if (data.settings) {
-                        settings = { ...settings, ...data.settings };
-                        document.getElementById('saved-sheet-url').value = settings.sheetUrl || '';
-                        document.getElementById('webhook-url-input').value = settings.webhookUrl || '';
-                    }
-                    renderCategorySelectOptions();
-                    renderFilterCategoryOptions();
-                    renderCategoryModalList();
-                    renderAll();
-                } else {
-                    // Inisialisasi dokumen pengaturan awal di cloud
-                    setDoc(settingsRef, { categories, settings }, { merge: true }).catch(() => {});
+                isCloudConnected = false;
+                updateSyncStatus('synced', 'Mode Lokal & Portable Link');
+                document.getElementById('cloud-user-id-display').textContent = `ID Perangkat: ${getLocalDeviceId()}`;
+                if (sharedRoomCode || hasPortableData) {
+                    await joinOnlineRoom(window.location.href, true);
                 }
-            }, (err) => {
-                console.error('Settings snapshot error:', err);
-            });
-
-            const txColRef = collection(db, 'artifacts', appId, 'users', userId, 'transactions');
-            unsubPrivateTx = onSnapshot(txColRef, (snapshot) => {
-                const list = [];
-                snapshot.forEach(docSnap => {
-                    list.push({ id: docSnap.id, ...docSnap.data() });
-                });
-                transactions = list;
-                saveLocalBackup();
-                renderAll();
-                updateSyncStatus('synced', 'Tersimpan Otomatis di Cloud');
-            }, (err) => {
-                console.error('Transactions snapshot error:', err);
-                updateSyncStatus('error', 'Gagal Sinkronisasi Cloud');
-            });
-        }
-
-        async function saveSettingsToCloud() {
-            saveLocalBackup();
-            if (!db || !currentUser) return;
-            updateSyncStatus('syncing', 'Menyimpan Pengaturan...');
-            try {
-                const settingsRef = doc(db, 'artifacts', appId, 'users', currentUser.uid, 'settings', 'main');
-                await setDoc(settingsRef, { settings }, { merge: true });
-                updateSyncStatus('synced', 'Tersimpan Otomatis di Cloud');
-            } catch (err) {
-                console.error('Save settings error:', err);
-                updateSyncStatus('error', 'Gagal Menyimpan');
             }
         }
 
         async function saveCategoriesToCloud() {
             saveLocalBackup();
-            if (!db || !currentUser) return;
+            if (!isCloudConnected || !db || !currentUser) {
+                saveLocalRoomSnapshot();
+                return;
+            }
             updateSyncStatus('syncing', 'Menyimpan Kategori...');
             try {
                 if (activeRoom) {
@@ -1272,11 +1142,12 @@
         }
 
         async function saveTransactionToCloud(tx) {
-            if (!db || !currentUser) {
+            if (!isCloudConnected || !db || !currentUser) {
                 const idx = transactions.findIndex(item => item.id === tx.id);
                 if (idx >= 0) transactions[idx] = tx;
                 else transactions.push(tx);
                 saveLocalBackup();
+                saveLocalRoomSnapshot();
                 renderAll();
                 return;
             }
@@ -1296,9 +1167,10 @@
         }
 
         async function deleteTransactionFromCloud(txId) {
-            if (!db || !currentUser) {
+            if (!isCloudConnected || !db || !currentUser) {
                 transactions = transactions.filter(item => item.id !== txId);
                 saveLocalBackup();
+                saveLocalRoomSnapshot();
                 renderAll();
                 return;
             }
@@ -1319,9 +1191,10 @@
 
         async function batchSaveTransactionsToCloud(txList) {
             if (!txList || txList.length === 0) return;
-            if (!db || !currentUser) {
+            if (!isCloudConnected || !db || !currentUser) {
                 transactions.push(...txList);
                 saveLocalBackup();
+                saveLocalRoomSnapshot();
                 renderAll();
                 return;
             }
@@ -1345,9 +1218,10 @@
         }
 
         async function clearAllTransactionsFromCloud() {
-            if (!db || !currentUser) {
+            if (!isCloudConnected || !db || !currentUser) {
                 transactions = [];
                 saveLocalBackup();
+                saveLocalRoomSnapshot();
                 renderAll();
                 return;
             }
@@ -1373,14 +1247,43 @@
         // 3. MODE ONLINE (BUKU KAS BERSAMA PUBLIK)
         // ==========================================
         async function createOnlineRoom(name, permission, includePrivateData) {
-            if (!db || !currentUser) {
-                showToast('Mode Online membutuhkan koneksi internet ke database cloud.', 'error');
-                return;
-            }
-
             const code = generateRoomCode();
             const currentTxSnapshot = includePrivateData ? [...transactions] : [];
             const currentCatSnapshot = JSON.parse(JSON.stringify(categories));
+            const ownerUid = currentUser ? currentUser.uid : getLocalDeviceId();
+
+            // Jika di GitHub Pages / tanpa Cloud Server, gunakan Mode Portable Live Link
+            if (!isCloudConnected || !db || !currentUser) {
+                activeRoom = {
+                    code,
+                    name,
+                    ownerId: ownerUid,
+                    permission,
+                    isPortable: true
+                };
+                transactions = currentTxSnapshot;
+                categories = currentCatSnapshot;
+                saveLocalRoomSnapshot();
+                saveRecentRoom(activeRoom);
+
+                try {
+                    const shareUrl = getRoomShareUrl(code);
+                    window.history.replaceState({}, '', shareUrl);
+                } catch (e) {
+                    // Abaikan jika history dibatasi
+                }
+
+                renderCategorySelectOptions();
+                renderFilterCategoryOptions();
+                renderCategoryModalList();
+                updateOnlineModeUI();
+                renderAll();
+
+                document.getElementById('online-modal').classList.add('hidden');
+                document.getElementById('online-modal').classList.remove('flex');
+                showToast(`Mode Online aktif (${code})! Klik "Salin Link Publik" untuk membagikan.`);
+                return;
+            }
 
             updateSyncStatus('syncing', 'Membuat Ruang Online...');
             try {
@@ -1413,22 +1316,108 @@
         }
 
         async function joinOnlineRoom(rawInput, silentOnError = false) {
-            if (!db || !currentUser) {
-                if (!silentOnError) showToast('Database cloud belum terhubung.', 'error');
-                return;
+            const rawStr = String(rawInput || '').trim();
+            let code = rawStr;
+            let portableEncoded = '';
+
+            // Ekstrak data portable baik dari query (?d=...) maupun hash (#data=...)
+            if (rawStr.includes('?d=') || rawStr.includes('&d=')) {
+                const matchD = rawStr.match(/[?&]d=([^&#]+)/);
+                if (matchD) portableEncoded = decodeURIComponent(matchD[1]);
+            }
+            if (!portableEncoded && rawStr.includes('#data=')) {
+                const hashPart = rawStr.split('#data=')[1] || '';
+                portableEncoded = decodeURIComponent(hashPart.split('&')[0]);
             }
 
-            let code = String(rawInput || '').trim();
             if (code.includes('room=')) {
                 try {
                     const u = new URL(code);
                     code = u.searchParams.get('room') || code;
+                    if (!portableEncoded && u.searchParams.get('d')) {
+                        portableEncoded = u.searchParams.get('d');
+                    }
+                    if (!portableEncoded && u.hash && u.hash.includes('data=')) {
+                        portableEncoded = u.hash.split('data=')[1].split('&')[0];
+                    }
                 } catch (e) {
-                    const match = code.match(/room=([A-Za-z0-9-]+)/);
-                    if (match) code = match[1];
+                    const match = code.match(/[?&]room=([^&#]+)/);
+                    if (match) code = decodeURIComponent(match[1]);
                 }
             }
-            code = code.toUpperCase();
+            code = code.split('#')[0].split('?')[0].toUpperCase();
+
+            // 1. Jika tautan membawa paket data Portable Link (?d=... atau #data=...)
+            if (portableEncoded) {
+                const decoded = decodePortablePayload(portableEncoded);
+                if (decoded && Array.isArray(decoded.tx)) {
+                    cleanupSubscriptions();
+                    const roomCode = (decoded.c || code || generateRoomCode()).toUpperCase();
+                    const localExisting = loadLocalRoomSnapshot(roomCode);
+
+                    activeRoom = {
+                        code: roomCode,
+                        name: decoded.n || `Buku Kas ${roomCode}`,
+                        ownerId: localExisting?.room?.ownerId || 'shared_link_owner',
+                        permission: decoded.p || 'readonly',
+                        isPortable: true
+                    };
+
+                    if (decoded.cat && decoded.cat.masuk && decoded.cat.keluar) {
+                        categories = decoded.cat;
+                    }
+
+                    transactions = decoded.tx.map((item, idx) => ({
+                        id: item.i || `tx_shared_${idx}`,
+                        type: item.t === 1 ? 'income' : 'expense',
+                        amount: Number(item.a) || 0,
+                        date: item.d || getTodayISO(),
+                        category: item.c || 'Lainnya',
+                        method: item.m || 'Tunai',
+                        note: item.n || '',
+                        createdAt: Number(item.ts) || idx
+                    }));
+
+                    saveRecentRoom(activeRoom);
+                    renderCategorySelectOptions();
+                    renderFilterCategoryOptions();
+                    renderCategoryModalList();
+                    updateOnlineModeUI();
+                    renderAll();
+
+                    document.getElementById('online-modal').classList.add('hidden');
+                    document.getElementById('online-modal').classList.remove('flex');
+                    if (!silentOnError) {
+                        showToast(`Membuka Buku Kas Online: ${activeRoom.name}`);
+                    }
+                    return;
+                }
+            }
+
+            // 2. Jika tidak ada Cloud Server, cek penyimpanan ruang lokal di perangkat ini
+            if (!isCloudConnected || !db || !currentUser) {
+                const localSnap = loadLocalRoomSnapshot(code);
+                if (localSnap && localSnap.room) {
+                    activeRoom = localSnap.room;
+                    if (localSnap.categories) categories = localSnap.categories;
+                    if (Array.isArray(localSnap.transactions)) transactions = localSnap.transactions;
+
+                    renderCategorySelectOptions();
+                    renderFilterCategoryOptions();
+                    renderCategoryModalList();
+                    updateOnlineModeUI();
+                    renderAll();
+
+                    document.getElementById('online-modal').classList.add('hidden');
+                    document.getElementById('online-modal').classList.remove('flex');
+                    if (!silentOnError) {
+                        showToast(`Membuka Ruang Kas: ${activeRoom.name}`);
+                    }
+                } else if (!silentOnError) {
+                    showToast('Untuk membuka buku kas dari perangkat lain tanpa server cloud, tempelkan Link Publik lengkapnya (bukan hanya kode pendek).', 'error');
+                }
+                return;
+            }
 
             if (!code) {
                 if (!silentOnError) showToast('Masukkan Kode Ruang Kas terlebih dahulu.', 'error');
@@ -1462,7 +1451,6 @@
 
                 saveRecentRoom(activeRoom);
 
-                // Perbarui URL tanpa reload halaman
                 try {
                     const url = new URL(window.location.href);
                     url.searchParams.set('room', code);
@@ -1471,7 +1459,6 @@
                     // Abaikan jika history API dibatasi iframe
                 }
 
-                // Dengarkan perubahan metadata & kategori ruang secara real-time
                 unsubRoomDoc = onSnapshot(roomRef, (snap) => {
                     if (!snap.exists()) return;
                     const d = snap.data();
@@ -1487,7 +1474,6 @@
                     renderAll();
                 });
 
-                // Dengarkan perubahan transaksi ruang secara real-time
                 const roomTxCol = collection(db, 'artifacts', appId, 'public', 'data', 'rooms', code, 'transactions');
                 unsubRoomTx = onSnapshot(roomTxCol, (snapshot) => {
                     const list = [];
@@ -1519,6 +1505,8 @@
             try {
                 const url = new URL(window.location.href);
                 url.searchParams.delete('room');
+                url.searchParams.delete('d');
+                url.hash = '';
                 window.history.replaceState({}, '', url.toString());
             } catch (e) {
                 // Abaikan
@@ -1531,14 +1519,25 @@
             updateOnlineModeUI();
             renderAll();
 
-            if (currentUser) {
+            if (isCloudConnected && currentUser) {
                 subscribePrivateData(currentUser.uid);
             }
             showToast('Kembali ke Mode Pribadi Anda.', 'info');
         }
 
         async function updateRoomPermission(newPermission) {
-            if (!db || !activeRoom || !currentUser || activeRoom.ownerId !== currentUser.uid) return;
+            if (!activeRoom) return;
+            const myId = currentUser ? currentUser.uid : getLocalDeviceId();
+            if (activeRoom.ownerId !== myId) return;
+
+            if (!isCloudConnected || !db || !currentUser) {
+                activeRoom.permission = newPermission;
+                saveLocalRoomSnapshot();
+                updateOnlineModeUI();
+                showToast('Izin akses diperbarui. Salin ulang Link Publik untuk membagikan perubahan.');
+                return;
+            }
+
             try {
                 const roomRef = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', activeRoom.code);
                 await updateDoc(roomRef, { permission: newPermission });
@@ -1571,10 +1570,10 @@
             const manageCatBtn = document.getElementById('open-category-modal-btn');
 
             if (activeRoom) {
-                const isOwner = currentUser && activeRoom.ownerId === currentUser.uid;
+                const myId = currentUser ? currentUser.uid : getLocalDeviceId();
+                const isOwner = activeRoom.ownerId === myId;
                 const editable = canEditCurrentBook();
 
-                // Banner atas
                 banner.classList.remove('hidden');
                 document.getElementById('banner-room-name').textContent = activeRoom.name;
                 document.getElementById('banner-room-code').textContent = activeRoom.code;
@@ -1582,16 +1581,20 @@
                     ? 'Pemilik Ruang'
                     : (editable ? 'Kolaborator (Bisa Edit)' : 'Mode Pengunjung (Hanya Lihat)');
 
-                // Tombol header
                 headerBtn.className = 'px-3 py-2 rounded-xl text-xs font-semibold bg-emerald-700 text-white hover:bg-emerald-800 transition shadow-sm flex items-center gap-1.5 ring-2 ring-emerald-300';
                 headerDot.className = 'w-2 h-2 rounded-full bg-emerald-300 animate-ping';
-                headerBtnText.textContent = `Online: ${activeRoom.code}`;
+                headerBtnText.textContent = `Live: ${activeRoom.code}`;
 
-                // Isi modal online
                 activeBox.classList.remove('hidden');
                 document.getElementById('modal-active-room-name').textContent = activeRoom.name;
                 document.getElementById('modal-room-code-text').textContent = activeRoom.code;
-                createRoomHeading.textContent = 'Atau Buat Ruang Kas Online Baru Lainnya';
+                createRoomHeading.textContent = 'Buat Ruang Kas Online Baru Lainnya';
+
+                const shareUrl = getRoomShareUrl(activeRoom.code);
+                const shareUrlInput = document.getElementById('modal-share-url-input');
+                const openNewTabLink = document.getElementById('modal-open-newtab-link');
+                if (shareUrlInput) shareUrlInput.value = shareUrl;
+                if (openNewTabLink) openNewTabLink.href = shareUrl;
 
                 if (isOwner) {
                     ownerPermBox.classList.remove('hidden');
@@ -1600,17 +1603,16 @@
                     ownerPermBox.classList.add('hidden');
                 }
 
-                // Atur visibilitas form input jika pengunjung hanya read-only
-                if (!editable) {
-                    formCard.classList.add('hidden');
-                    chartCard.classList.remove('lg:col-span-7');
-                    chartCard.classList.add('lg:col-span-12');
-                    manageCatBtn.classList.add('hidden');
-                } else {
+                if (editable) {
                     formCard.classList.remove('hidden');
                     chartCard.classList.remove('lg:col-span-12');
                     chartCard.classList.add('lg:col-span-7');
                     manageCatBtn.classList.remove('hidden');
+                } else {
+                    formCard.classList.add('hidden');
+                    chartCard.classList.remove('lg:col-span-7');
+                    chartCard.classList.add('lg:col-span-12');
+                    manageCatBtn.classList.add('hidden');
                 }
             } else {
                 banner.classList.add('hidden');
@@ -1628,154 +1630,412 @@
             }
         }
 
+        function saveRecentRoom(room) {
+            if (!room || !room.code) return;
+            try {
+                const raw = localStorage.getItem(RECENT_ROOMS_KEY);
+                const list = raw ? JSON.parse(raw) : [];
+                const filtered = list.filter(item => item.code !== room.code);
+                filtered.unshift({
+                    code: room.code,
+                    name: room.name || room.code,
+                    url: getRoomShareUrl(room.code),
+                    updatedAt: Date.now()
+                });
+                recentRooms = filtered.slice(0, 5);
+                localStorage.setItem(RECENT_ROOMS_KEY, JSON.stringify(recentRooms));
+                renderRecentRooms();
+            } catch (e) {
+                // Abaikan
+            }
+        }
+
+        function renderRecentRooms() {
+            const section = document.getElementById('recent-rooms-section');
+            const listEl = document.getElementById('recent-rooms-list');
+            try {
+                const raw = localStorage.getItem(RECENT_ROOMS_KEY);
+                recentRooms = raw ? JSON.parse(raw) : [];
+            } catch (e) {
+                recentRooms = [];
+            }
+
+            if (!recentRooms || recentRooms.length === 0) {
+                section.classList.add('hidden');
+                return;
+            }
+
+            section.classList.remove('hidden');
+            listEl.innerHTML = recentRooms.map(r => `
+                <div class="p-3 flex items-center justify-between gap-2 hover:bg-slate-50 transition">
+                    <div class="min-w-0">
+                        <p class="text-xs font-bold text-slate-800 truncate">${escapeHTML(r.name)}</p>
+                        <p class="text-[11px] font-mono text-slate-500">${escapeHTML(r.code)}</p>
+                    </div>
+                    <button type="button" data-open-recent="${escapeHTML(r.url || r.code)}" class="px-3 py-1.5 rounded-lg bg-brand-50 text-brand-700 hover:bg-brand-100 text-xs font-semibold shrink-0 transition">
+                        Buka
+                    </button>
+                </div>
+            `).join('');
+
+            listEl.querySelectorAll('[data-open-recent]').forEach(btn => {
+                btn.addEventListener('click', () => {
+                    joinOnlineRoom(btn.getAttribute('data-open-recent'), false);
+                });
+            });
+        }
+
         // ==========================================
-        // 4. PENGELOLAAN KATEGORI KUSTOM DINAMIS
+        // 4. UTILITAS FORMATTER, BACKUP & UI
         // ==========================================
-        function getCategoryMeta(type, catName) {
+        function generateRoomCode() {
+            const num = Math.floor(100000 + Math.random() * 900000);
+            return `KAS-${num}`;
+        }
+
+        function getTodayISO() {
+            const now = new Date();
+            const offset = now.getTimezoneOffset();
+            const local = new Date(now.getTime() - offset * 60000);
+            return local.toISOString().split('T')[0];
+        }
+
+        function formatRupiah(amount) {
+            const num = Number(amount) || 0;
+            const prefix = num < 0 ? '-Rp ' : 'Rp ';
+            return prefix + Math.abs(num).toLocaleString('id-ID');
+        }
+
+        function formatRibuanInput(val) {
+            const digits = String(val || '').replace(/\D/g, '');
+            if (!digits) return '';
+            return Number(digits).toLocaleString('id-ID');
+        }
+
+        function parseRibuanInput(val) {
+            const digits = String(val || '').replace(/\D/g, '');
+            return digits ? Number(digits) : 0;
+        }
+
+        function formatDateID(isoDate) {
+            if (!isoDate) return '-';
+            const parts = String(isoDate).split('-');
+            if (parts.length !== 3) return isoDate;
+            const months = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
+            const mIdx = parseInt(parts[1], 10) - 1;
+            return `${parts[2]} ${months[mIdx] || parts[1]} ${parts[0]}`;
+        }
+
+        function escapeHTML(str) {
+            return String(str || '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
+        function showToast(message, type = 'success') {
+            const container = document.getElementById('toast-container');
+            const toast = document.createElement('div');
+            const colors = {
+                success: 'bg-slate-900 text-white border-emerald-500/40',
+                error: 'bg-rose-600 text-white border-rose-400',
+                info: 'bg-brand-600 text-white border-brand-400'
+            };
+            toast.className = `pointer-events-auto px-4 py-3 rounded-xl shadow-lg border text-xs sm:text-sm font-medium flex items-center gap-2.5 transform transition-all duration-300 ${colors[type] || colors.success}`;
+            toast.innerHTML = `<span class="flex-1 leading-snug">${escapeHTML(message)}</span>`;
+            container.appendChild(toast);
+
+            setTimeout(() => {
+                toast.style.opacity = '0';
+                toast.style.transform = 'translateY(8px)';
+                setTimeout(() => toast.remove(), 300);
+            }, 3500);
+        }
+
+        function showConfirmModal(title, message, onConfirm) {
+            const modal = document.getElementById('confirm-modal');
+            document.getElementById('confirm-title').textContent = title;
+            document.getElementById('confirm-message').textContent = message;
+            modal.classList.remove('hidden');
+            modal.classList.add('flex');
+
+            const okBtn = document.getElementById('confirm-ok-btn');
+            const cancelBtn = document.getElementById('confirm-cancel-btn');
+
+            const close = () => {
+                modal.classList.add('hidden');
+                modal.classList.remove('flex');
+                okBtn.onclick = null;
+                cancelBtn.onclick = null;
+            };
+
+            okBtn.onclick = () => {
+                close();
+                if (typeof onConfirm === 'function') onConfirm();
+            };
+            cancelBtn.onclick = close;
+        }
+
+        function updateSyncStatus(state, text) {
+            const badge = document.getElementById('cloud-sync-badge');
+            const dot = document.getElementById('cloud-sync-dot');
+            const label = document.getElementById('cloud-sync-text');
+            if (!badge || !dot || !label) return;
+
+            label.textContent = text;
+            if (state === 'synced') {
+                badge.className = 'inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200/80';
+                dot.className = 'w-1.5 h-1.5 rounded-full bg-emerald-500';
+            } else if (state === 'syncing') {
+                badge.className = 'inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-amber-50 text-amber-700 border border-amber-200/80';
+                dot.className = 'w-1.5 h-1.5 rounded-full bg-amber-500 animate-ping';
+            } else {
+                badge.className = 'inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-rose-50 text-rose-700 border border-rose-200/80';
+                dot.className = 'w-1.5 h-1.5 rounded-full bg-rose-500';
+            }
+        }
+
+        function copyTextToClipboard(text, successMsg) {
+            if (navigator.clipboard && window.isSecureContext) {
+                navigator.clipboard.writeText(text).then(() => {
+                    showToast(successMsg || 'Berhasil disalin ke clipboard!');
+                }).catch(() => {
+                    fallbackCopyText(text, successMsg);
+                });
+            } else {
+                fallbackCopyText(text, successMsg);
+            }
+        }
+
+        function fallbackCopyText(text, successMsg) {
+            const textarea = document.createElement('textarea');
+            textarea.value = text;
+            textarea.style.position = 'fixed';
+            textarea.style.opacity = '0';
+            document.body.appendChild(textarea);
+            textarea.select();
+            try {
+                document.execCommand('copy');
+                showToast(successMsg || 'Berhasil disalin ke clipboard!');
+            } catch (e) {
+                showToast('Gagal menyalin otomatis. Silakan salin manual.', 'error');
+            }
+            document.body.removeChild(textarea);
+        }
+
+        function saveLocalBackup() {
+            if (activeRoom) return;
+            try {
+                localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify({
+                    transactions,
+                    categories,
+                    settings
+                }));
+            } catch (e) {
+                // Abaikan jika localStorage penuh
+            }
+        }
+
+        function loadLocalBackup() {
+            try {
+                const raw = localStorage.getItem(LOCAL_STORAGE_KEY);
+                if (!raw) return;
+                const parsed = JSON.parse(raw);
+                if (Array.isArray(parsed.transactions)) transactions = parsed.transactions;
+                if (parsed.categories && parsed.categories.masuk && parsed.categories.keluar) {
+                    categories = parsed.categories;
+                }
+                if (parsed.settings) settings = { ...settings, ...parsed.settings };
+            } catch (e) {
+                // Abaikan jika rusak
+            }
+        }
+
+        function cleanupSubscriptions() {
+            if (typeof unsubPrivateTx === 'function') { unsubPrivateTx(); unsubPrivateTx = null; }
+            if (typeof unsubPrivateSettings === 'function') { unsubPrivateSettings(); unsubPrivateSettings = null; }
+            if (typeof unsubRoomDoc === 'function') { unsubRoomDoc(); unsubRoomDoc = null; }
+            if (typeof unsubRoomTx === 'function') { unsubRoomTx(); unsubRoomTx = null; }
+        }
+
+        function subscribePrivateData(userId) {
+            cleanupSubscriptions();
+            if (!db || !userId) return;
+
+            const settingsRef = doc(db, 'artifacts', appId, 'users', userId, 'settings', 'main');
+            unsubPrivateSettings = onSnapshot(settingsRef, (snap) => {
+                if (snap.exists()) {
+                    const data = snap.data();
+                    if (data.categories && data.categories.masuk && data.categories.keluar) {
+                        categories = data.categories;
+                        renderCategorySelectOptions();
+                        renderFilterCategoryOptions();
+                        renderCategoryModalList();
+                    }
+                    if (data.settings) {
+                        settings = { ...settings, ...data.settings };
+                    }
+                    saveLocalBackup();
+                    renderAll();
+                }
+            });
+
+            const txCol = collection(db, 'artifacts', appId, 'users', userId, 'transactions');
+            unsubPrivateTx = onSnapshot(txCol, (snapshot) => {
+                const list = [];
+                snapshot.forEach(docSnap => {
+                    list.push({ id: docSnap.id, ...docSnap.data() });
+                });
+                transactions = list;
+                saveLocalBackup();
+                renderAll();
+                updateSyncStatus('synced', 'Tersimpan Otomatis di Cloud');
+            });
+        }
+
+        async function saveSettingsToCloud() {
+            saveLocalBackup();
+            if (!isCloudConnected || !db || !currentUser || activeRoom) return;
+            updateSyncStatus('syncing', 'Menyimpan Pengaturan...');
+            try {
+                const settingsRef = doc(db, 'artifacts', appId, 'users', currentUser.uid, 'settings', 'main');
+                await setDoc(settingsRef, { settings }, { merge: true });
+                updateSyncStatus('synced', 'Tersimpan Otomatis di Cloud');
+            } catch (err) {
+                console.error('Save settings error:', err);
+            }
+        }
+
+        // ==========================================
+        // 5. MANAJEMEN KATEGORI KUSTOM
+        // ==========================================
+        let activeCategoryTab = 'masuk';
+
+        function getCategoryMeta(type, name) {
             const list = type === 'income' ? categories.masuk : categories.keluar;
-            const found = list.find(c => c.name.toLowerCase() === String(catName || '').toLowerCase());
+            const found = list.find(c => c.name.toLowerCase() === String(name || '').toLowerCase());
             if (found) return found;
             return {
-                id: 'fallback',
-                name: catName || 'Lainnya',
+                name: name || 'Lainnya',
                 color: type === 'income' ? '#10b981' : '#f43f5e',
                 icon: type === 'income' ? '💰' : '📌'
             };
         }
 
         function renderCategorySelectOptions(selectedValue = '') {
-            const type = document.getElementById('tx-type').value;
+            const txType = document.getElementById('tx-type').value;
             const select = document.getElementById('tx-category');
-            const list = type === 'income' ? categories.masuk : categories.keluar;
+            const list = txType === 'income' ? categories.masuk : categories.keluar;
 
-            const prevVal = selectedValue || select.value;
-            select.innerHTML = list.map(cat => `
-                <option value="${escapeHTML(cat.name)}">${escapeHTML(cat.icon)} ${escapeHTML(cat.name)}</option>
-            `).join('');
+            select.innerHTML = list.map(cat =>
+                `<option value="${escapeHTML(cat.name)}">${escapeHTML(cat.icon)} ${escapeHTML(cat.name)}</option>`
+            ).join('');
 
-            if (prevVal && list.some(c => c.name === prevVal)) {
-                select.value = prevVal;
+            if (selectedValue && list.some(c => c.name === selectedValue)) {
+                select.value = selectedValue;
             }
         }
 
         function renderFilterCategoryOptions() {
-            const select = document.getElementById('filter-category');
-            const prevVal = select.value;
-            const allNames = new Map();
-
-            categories.masuk.forEach(c => allNames.set(c.name, `${c.icon} ${c.name}`));
-            categories.keluar.forEach(c => {
-                if (!allNames.has(c.name)) {
-                    allNames.set(c.name, `${c.icon} ${c.name}`);
-                }
-            });
-            transactions.forEach(tx => {
-                if (tx.category && !allNames.has(tx.category)) {
-                    allNames.set(tx.category, tx.category);
-                }
-            });
+            const filterSelect = document.getElementById('filter-category');
+            const currentVal = filterSelect.value;
+            const allNames = new Set([
+                ...categories.masuk.map(c => c.name),
+                ...categories.keluar.map(c => c.name),
+                ...transactions.map(t => t.category)
+            ]);
 
             let html = '<option value="all">Semua Kategori</option>';
-            allNames.forEach((label, name) => {
-                html += `<option value="${escapeHTML(name)}">${escapeHTML(label)}</option>`;
+            allNames.forEach(name => {
+                if (name) {
+                    html += `<option value="${escapeHTML(name)}">${escapeHTML(name)}</option>`;
+                }
             });
-            select.innerHTML = html;
-
-            if (prevVal && (prevVal === 'all' || allNames.has(prevVal))) {
-                select.value = prevVal;
+            filterSelect.innerHTML = html;
+            if (currentVal && Array.from(allNames).includes(currentVal)) {
+                filterSelect.value = currentVal;
             }
         }
 
         function renderCategoryModalList() {
             const container = document.getElementById('category-list-container');
-            const label = document.getElementById('cat-list-label');
             const list = activeCategoryTab === 'masuk' ? categories.masuk : categories.keluar;
+            document.getElementById('cat-list-label').textContent =
+                activeCategoryTab === 'masuk' ? 'Daftar Kategori Uang Masuk' : 'Daftar Kategori Uang Keluar';
 
-            label.textContent = activeCategoryTab === 'masuk'
-                ? `Daftar Kategori Uang Masuk (${list.length})`
-                : `Daftar Kategori Uang Keluar (${list.length})`;
-
-            if (list.length === 0) {
-                container.innerHTML = '<div class="p-4 text-center text-xs text-slate-400">Belum ada kategori. Tambahkan di atas.</div>';
+            if (!list.length) {
+                container.innerHTML = '<div class="p-4 text-center text-xs text-slate-400">Belum ada kategori.</div>';
                 return;
             }
 
             container.innerHTML = list.map(cat => `
-                <div class="flex items-center justify-between px-3.5 py-2.5 hover:bg-slate-50 transition">
-                    <div class="flex items-center gap-2.5">
-                        <span class="w-8 h-8 rounded-xl flex items-center justify-center text-base border" style="background-color: ${escapeHTML(cat.color)}18; border-color: ${escapeHTML(cat.color)}40;">
+                <div class="p-3 flex items-center justify-between gap-2 hover:bg-slate-50 transition">
+                    <div class="flex items-center gap-2.5 min-w-0">
+                        <span class="w-8 h-8 rounded-xl flex items-center justify-center text-base shrink-0" style="background-color: ${escapeHTML(cat.color)}20; border: 1px solid ${escapeHTML(cat.color)}40;">
                             ${escapeHTML(cat.icon)}
                         </span>
-                        <div>
-                            <p class="text-xs sm:text-sm font-semibold text-slate-800">${escapeHTML(cat.name)}</p>
-                            <span class="inline-block w-10 h-1.5 rounded-full" style="background-color: ${escapeHTML(cat.color)};"></span>
+                        <div class="min-w-0">
+                            <p class="text-xs sm:text-sm font-semibold text-slate-800 truncate">${escapeHTML(cat.name)}</p>
+                            <span class="inline-block w-3 h-3 rounded-full align-middle" style="background-color: ${escapeHTML(cat.color)}"></span>
+                            <span class="text-[11px] font-mono text-slate-400 ml-1">${escapeHTML(cat.color)}</span>
                         </div>
                     </div>
-                    <div class="flex items-center gap-1">
-                        <button type="button" data-cat-id="${escapeHTML(cat.id)}" class="edit-cat-btn p-1.5 rounded-lg text-slate-500 hover:text-brand-600 hover:bg-brand-50 transition" title="Ubah Kategori">
+                    <div class="flex items-center gap-1.5 shrink-0">
+                        <button type="button" data-edit-cat="${escapeHTML(cat.id)}" class="p-1.5 rounded-lg text-slate-500 hover:text-brand-600 hover:bg-brand-50 transition" title="Edit Kategori">
                             <i data-lucide="pencil" class="w-4 h-4"></i>
                         </button>
-                        <button type="button" data-cat-id="${escapeHTML(cat.id)}" class="delete-cat-btn p-1.5 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-rose-50 transition" title="Hapus Kategori">
+                        <button type="button" data-del-cat="${escapeHTML(cat.id)}" class="p-1.5 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-rose-50 transition" title="Hapus Kategori">
                             <i data-lucide="trash-2" class="w-4 h-4"></i>
                         </button>
                     </div>
                 </div>
             `).join('');
 
-            if (window.lucide) {
-                lucide.createIcons({ nodes: [container] });
-            }
+            if (window.lucide) lucide.createIcons();
 
-            container.querySelectorAll('.edit-cat-btn').forEach(btn => {
+            container.querySelectorAll('[data-edit-cat]').forEach(btn => {
                 btn.addEventListener('click', () => {
-                    const id = btn.getAttribute('data-cat-id');
-                    const cat = list.find(c => c.id === id);
-                    if (!cat) return;
-                    document.getElementById('cat-edit-id').value = cat.id;
-                    document.getElementById('cat-icon-input').value = cat.icon;
-                    document.getElementById('cat-name-input').value = cat.name;
-                    document.getElementById('cat-color-input').value = cat.color;
-                    document.getElementById('cat-form-title').textContent = `Ubah Kategori: ${cat.name}`;
+                    const id = btn.getAttribute('data-edit-cat');
+                    const item = list.find(c => c.id === id);
+                    if (!item) return;
+                    document.getElementById('cat-edit-id').value = item.id;
+                    document.getElementById('cat-name-input').value = item.name;
+                    document.getElementById('cat-icon-input').value = item.icon;
+                    document.getElementById('cat-color-input').value = item.color;
+                    document.getElementById('cat-form-title').textContent = 'Ubah Kategori';
                     document.getElementById('cat-submit-btn').textContent = 'Simpan';
                     document.getElementById('cat-cancel-edit').classList.remove('hidden');
                 });
             });
 
-            container.querySelectorAll('.delete-cat-btn').forEach(btn => {
-                btn.addEventListener('click', () => {
+            container.querySelectorAll('[data-del-cat]').forEach(btn => {
+                btn.addEventListener('click', async () => {
+                    const id = btn.getAttribute('data-del-cat');
                     if (list.length <= 1) {
                         showToast('Minimal harus tersisa 1 kategori.', 'error');
                         return;
                     }
-                    const id = btn.getAttribute('data-cat-id');
-                    const cat = list.find(c => c.id === id);
-                    if (!cat) return;
-
-                    openConfirmModal(
-                        'Hapus Kategori?',
-                        `Kategori "${cat.name}" akan dihapus dari daftar pilihan.`,
-                        async () => {
-                            if (activeCategoryTab === 'masuk') {
-                                categories.masuk = categories.masuk.filter(c => c.id !== id);
-                            } else {
-                                categories.keluar = categories.keluar.filter(c => c.id !== id);
-                            }
-                            resetCategoryForm();
-                            renderCategoryModalList();
-                            renderCategorySelectOptions();
-                            renderFilterCategoryOptions();
-                            await saveCategoriesToCloud();
-                            showToast(`Kategori "${cat.name}" dihapus.`);
-                        }
-                    );
+                    if (activeCategoryTab === 'masuk') {
+                        categories.masuk = categories.masuk.filter(c => c.id !== id);
+                    } else {
+                        categories.keluar = categories.keluar.filter(c => c.id !== id);
+                    }
+                    await saveCategoriesToCloud();
+                    renderCategorySelectOptions();
+                    renderFilterCategoryOptions();
+                    renderCategoryModalList();
+                    renderAll();
+                    showToast('Kategori berhasil dihapus.');
                 });
             });
         }
 
         function resetCategoryForm() {
             document.getElementById('cat-edit-id').value = '';
-            document.getElementById('cat-icon-input').value = activeCategoryTab === 'masuk' ? '💰' : '🛒';
             document.getElementById('cat-name-input').value = '';
+            document.getElementById('cat-icon-input').value = activeCategoryTab === 'masuk' ? '💰' : '📦';
             document.getElementById('cat-color-input').value = activeCategoryTab === 'masuk' ? '#10b981' : '#f43f5e';
             document.getElementById('cat-form-title').textContent = 'Tambah Kategori Baru';
             document.getElementById('cat-submit-btn').textContent = 'Tambah';
@@ -1783,67 +2043,51 @@
         }
 
         // ==========================================
-        // 5. PERHITUNGAN SALDO BERJALAN & RENDER UI
+        // 6. PERHITUNGAN BUKU KAS, TABEL & GRAFIK
         // ==========================================
-        function computeTransactionsWithBalance() {
-            // Urutkan kronologis dari terlama ke terbaru untuk menghitung saldo berjalan
-            const sortedAsc = [...transactions].sort((a, b) => {
-                const dateCmp = String(a.date || '').localeCompare(String(b.date || ''));
-                if (dateCmp !== 0) return dateCmp;
+        let chartInstance = null;
+        let chartMode = 'bar'; // 'bar' | 'doughnut'
+
+        function getProcessedTransactions() {
+            const sorted = [...transactions].sort((a, b) => {
+                if (a.date !== b.date) return a.date.localeCompare(b.date);
                 return (Number(a.createdAt) || 0) - (Number(b.createdAt) || 0);
             });
 
             let runningBalance = 0;
-            const allWithBalance = sortedAsc.map((tx, idx) => {
+            const withBalance = sorted.map(tx => {
                 const amt = Number(tx.amount) || 0;
-                if (tx.type === 'income') {
-                    runningBalance += amt;
-                } else {
-                    runningBalance -= amt;
-                }
-                return {
-                    ...tx,
-                    rowNumber: idx + 1,
-                    runningBalance
-                };
+                if (tx.type === 'income') runningBalance += amt;
+                else runningBalance -= amt;
+                return { ...tx, amount: amt, runningBalance };
             });
 
-            // Terapkan filter pencarian & tanggal
-            const searchQuery = document.getElementById('filter-search').value.trim().toLowerCase();
-            const filterType = document.getElementById('filter-type').value;
-            const filterCategory = document.getElementById('filter-category').value;
-            const filterStart = document.getElementById('filter-date-start').value;
-            const filterEnd = document.getElementById('filter-date-end').value;
+            const search = (document.getElementById('filter-search').value || '').toLowerCase().trim();
+            const typeFilter = document.getElementById('filter-type').value;
+            const catFilter = document.getElementById('filter-category').value;
+            const startFilter = document.getElementById('filter-date-start').value;
+            const endFilter = document.getElementById('filter-date-end').value;
 
-            const filteredList = allWithBalance.filter(tx => {
-                if (filterType !== 'all' && tx.type !== filterType) return false;
-                if (filterCategory !== 'all' && tx.category !== filterCategory) return false;
-                if (filterStart && tx.date < filterStart) return false;
-                if (filterEnd && tx.date > filterEnd) return false;
-                if (searchQuery) {
-                    const hay = `${tx.note || ''} ${tx.category || ''} ${tx.method || ''}`.toLowerCase();
-                    if (!hay.includes(searchQuery)) return false;
+            return withBalance.filter(tx => {
+                if (typeFilter !== 'all' && tx.type !== typeFilter) return false;
+                if (catFilter !== 'all' && tx.category !== catFilter) return false;
+                if (startFilter && tx.date < startFilter) return false;
+                if (endFilter && tx.date > endFilter) return false;
+                if (search) {
+                    const hay = `${tx.note} ${tx.category} ${tx.method}`.toLowerCase();
+                    if (!hay.includes(search)) return false;
                 }
                 return true;
             });
-
-            return { allWithBalance, filteredList };
         }
 
         function renderAll() {
-            const { allWithBalance, filteredList } = computeTransactionsWithBalance();
-            renderSummary(allWithBalance);
-            renderTable(filteredList);
-            renderChart(allWithBalance);
-        }
-
-        function renderSummary(allWithBalance) {
             let totalIncome = 0;
-            let totalExpense = 0;
             let countIncome = 0;
+            let totalExpense = 0;
             let countExpense = 0;
 
-            allWithBalance.forEach(tx => {
+            transactions.forEach(tx => {
                 const amt = Number(tx.amount) || 0;
                 if (tx.type === 'income') {
                     totalIncome += amt;
@@ -1854,163 +2098,159 @@
                 }
             });
 
-            const balance = totalIncome - totalExpense;
+            const netBalance = totalIncome - totalExpense;
             document.getElementById('summary-income').textContent = formatRupiah(totalIncome);
             document.getElementById('count-income').textContent = `${countIncome} transaksi masuk`;
-
             document.getElementById('summary-expense').textContent = formatRupiah(totalExpense);
             document.getElementById('count-expense').textContent = `${countExpense} transaksi keluar`;
 
             const balanceEl = document.getElementById('summary-balance');
-            const statusEl = document.getElementById('balance-status');
-            balanceEl.textContent = formatRupiah(balance);
-
-            if (balance > 0) {
+            const balanceStatusEl = document.getElementById('balance-status');
+            balanceEl.textContent = formatRupiah(netBalance);
+            if (netBalance > 0) {
                 balanceEl.className = 'text-xl sm:text-2xl font-bold text-emerald-600 tracking-tight break-words';
-                statusEl.textContent = 'Surplus (Kas Positif)';
-            } else if (balance < 0) {
+                balanceStatusEl.textContent = 'Surplus (Pemasukan > Pengeluaran)';
+            } else if (netBalance < 0) {
                 balanceEl.className = 'text-xl sm:text-2xl font-bold text-rose-600 tracking-tight break-words';
-                statusEl.textContent = 'Defisit (Pengeluaran > Pemasukan)';
+                balanceStatusEl.textContent = 'Defisit (Pengeluaran > Pemasukan)';
             } else {
                 balanceEl.className = 'text-xl sm:text-2xl font-bold text-slate-900 tracking-tight break-words';
-                statusEl.textContent = 'Selisih masuk & keluar';
+                balanceStatusEl.textContent = 'Seimbang (Rp 0)';
             }
 
-            // Rasio tabungan / efisiensi
+            const ratioEl = document.getElementById('summary-ratio');
+            const badgeEl = document.getElementById('ratio-badge');
+            const barEl = document.getElementById('ratio-bar');
             let ratio = 0;
             if (totalIncome > 0) {
                 ratio = Math.round(((totalIncome - totalExpense) / totalIncome) * 100);
             } else if (totalExpense > 0) {
                 ratio = -100;
             }
-
+            ratioEl.textContent = `${ratio}%`;
             const clampedBar = Math.max(0, Math.min(100, ratio));
-            document.getElementById('summary-ratio').textContent = `${ratio}%`;
-            document.getElementById('ratio-bar').style.width = `${clampedBar}%`;
+            barEl.style.width = `${clampedBar}%`;
 
-            const badgeEl = document.getElementById('ratio-badge');
-            const barEl = document.getElementById('ratio-bar');
             if (totalIncome === 0 && totalExpense === 0) {
                 badgeEl.textContent = 'Netral';
                 badgeEl.className = 'text-xs font-medium px-2 py-0.5 rounded-full bg-slate-100 text-slate-600';
-                barEl.className = 'bg-brand-600 h-1.5 rounded-full transition-all duration-300';
+                barEl.className = 'bg-slate-400 h-1.5 rounded-full transition-all duration-300';
             } else if (ratio >= 20) {
                 badgeEl.textContent = 'Sehat';
-                badgeEl.className = 'text-xs font-medium px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700';
+                badgeEl.className = 'text-xs font-medium px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700';
                 barEl.className = 'bg-emerald-500 h-1.5 rounded-full transition-all duration-300';
             } else if (ratio >= 0) {
-                badgeEl.textContent = 'Waspada';
-                badgeEl.className = 'text-xs font-medium px-2 py-0.5 rounded-full bg-amber-100 text-amber-700';
+                badgeEl.textContent = 'Tipis';
+                badgeEl.className = 'text-xs font-medium px-2 py-0.5 rounded-full bg-amber-50 text-amber-700';
                 barEl.className = 'bg-amber-500 h-1.5 rounded-full transition-all duration-300';
             } else {
                 badgeEl.textContent = 'Defisit';
-                badgeEl.className = 'text-xs font-medium px-2 py-0.5 rounded-full bg-rose-100 text-rose-700';
+                badgeEl.className = 'text-xs font-medium px-2 py-0.5 rounded-full bg-rose-50 text-rose-700';
                 barEl.className = 'bg-rose-500 h-1.5 rounded-full transition-all duration-300';
             }
-        }
 
-        function renderTable(filteredList) {
+            const filtered = getProcessedTransactions();
             const tbody = document.getElementById('transaction-table-body');
             const tfoot = document.getElementById('transaction-table-foot');
             const emptyState = document.getElementById('table-empty-state');
             const editable = canEditCurrentBook();
 
-            if (filteredList.length === 0) {
+            if (filtered.length === 0) {
                 tbody.innerHTML = '';
                 tfoot.classList.add('hidden');
                 emptyState.classList.remove('hidden');
-                const emptySeedBtn = document.getElementById('empty-seed-btn');
-                if (emptySeedBtn) {
-                    emptySeedBtn.classList.toggle('hidden', !editable);
-                }
-                return;
+            } else {
+                emptyState.classList.add('hidden');
+                tfoot.classList.remove('hidden');
+
+                let fIncome = 0;
+                let fExpense = 0;
+
+                tbody.innerHTML = filtered.map(tx => {
+                    const isInc = tx.type === 'income';
+                    if (isInc) fIncome += tx.amount;
+                    else fExpense += tx.amount;
+
+                    const catMeta = getCategoryMeta(tx.type, tx.category);
+                    const balClass = tx.runningBalance >= 0 ? 'text-slate-900' : 'text-rose-600';
+
+                    return `
+                        <tr class="hover:bg-slate-50/80 transition">
+                            <td class="py-3 px-4 whitespace-nowrap text-xs font-medium text-slate-600">${formatDateID(tx.date)}</td>
+                            <td class="py-3 px-4 font-medium text-slate-900">${escapeHTML(tx.note)}</td>
+                            <td class="py-3 px-4 whitespace-nowrap">
+                                <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold" style="background-color: ${escapeHTML(catMeta.color)}18; color: ${escapeHTML(catMeta.color)};">
+                                    <span>${escapeHTML(catMeta.icon)}</span>
+                                    <span>${escapeHTML(tx.category)}</span>
+                                </span>
+                            </td>
+                            <td class="py-3 px-4 whitespace-nowrap text-xs text-slate-500">${escapeHTML(tx.method || 'Tunai')}</td>
+                            <td class="py-3 px-4 text-right whitespace-nowrap font-semibold text-emerald-600">${isInc ? formatRupiah(tx.amount) : '-'}</td>
+                            <td class="py-3 px-4 text-right whitespace-nowrap font-semibold text-rose-600">${!isInc ? formatRupiah(tx.amount) : '-'}</td>
+                            <td class="py-3 px-4 text-right whitespace-nowrap font-bold ${balClass}">${formatRupiah(tx.runningBalance)}</td>
+                            <td class="py-3 px-4 text-center whitespace-nowrap">
+                                ${editable ? `
+                                    <div class="inline-flex items-center gap-1">
+                                        <button type="button" data-edit-tx="${escapeHTML(tx.id)}" class="p-1.5 rounded-lg text-slate-400 hover:text-brand-600 hover:bg-brand-50 transition" title="Edit Transaksi">
+                                            <i data-lucide="pencil" class="w-4 h-4"></i>
+                                        </button>
+                                        <button type="button" data-del-tx="${escapeHTML(tx.id)}" class="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition" title="Hapus Transaksi">
+                                            <i data-lucide="trash-2" class="w-4 h-4"></i>
+                                        </button>
+                                    </div>
+                                ` : '<span class="text-[11px] text-slate-400">Read-Only</span>'}
+                            </td>
+                        </tr>
+                    `;
+                }).join('');
+
+                document.getElementById('foot-income').textContent = formatRupiah(fIncome);
+                document.getElementById('foot-expense').textContent = formatRupiah(fExpense);
+                const lastBal = filtered[filtered.length - 1].runningBalance;
+                const footBalEl = document.getElementById('foot-balance');
+                footBalEl.textContent = formatRupiah(lastBal);
+                footBalEl.className = `py-3.5 px-4 text-right whitespace-nowrap ${lastBal >= 0 ? 'text-slate-900' : 'text-rose-600'}`;
+
+                if (window.lucide) lucide.createIcons();
+
+                tbody.querySelectorAll('[data-edit-tx]').forEach(btn => {
+                    btn.addEventListener('click', () => startEditTransaction(btn.getAttribute('data-edit-tx')));
+                });
+                tbody.querySelectorAll('[data-del-tx]').forEach(btn => {
+                    btn.addEventListener('click', () => {
+                        const id = btn.getAttribute('data-del-tx');
+                        showConfirmModal('Hapus Transaksi', 'Apakah Anda yakin ingin menghapus catatan transaksi ini?', () => {
+                            deleteTransactionFromCloud(id);
+                            showToast('Transaksi berhasil dihapus.');
+                        });
+                    });
+                });
             }
 
-            emptyState.classList.add('hidden');
-            tfoot.classList.remove('hidden');
+            renderChart();
 
-            let filterIncome = 0;
-            let filterExpense = 0;
-
-            // Tampilkan terbaru di atas dalam tabel, tetap mempertahankan runningBalance kronologis
-            const displayRows = [...filteredList].reverse();
-
-            tbody.innerHTML = displayRows.map(tx => {
-                const isIncome = tx.type === 'income';
-                const amt = Number(tx.amount) || 0;
-                if (isIncome) filterIncome += amt;
-                else filterExpense += amt;
-
-                const catMeta = getCategoryMeta(tx.type, tx.category);
-                const balClass = tx.runningBalance < 0 ? 'text-rose-600' : 'text-slate-900';
-
-                const actionButtons = editable
-                    ? `<div class="inline-flex items-center gap-1">
-                            <button type="button" data-id="${escapeHTML(tx.id)}" class="edit-tx-btn p-1.5 rounded-lg text-slate-500 hover:text-brand-600 hover:bg-brand-50 transition" title="Edit Transaksi">
-                                <i data-lucide="pencil" class="w-4 h-4"></i>
-                            </button>
-                            <button type="button" data-id="${escapeHTML(tx.id)}" class="delete-tx-btn p-1.5 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-rose-50 transition" title="Hapus Transaksi">
-                                <i data-lucide="trash-2" class="w-4 h-4"></i>
-                            </button>
-                       </div>`
-                    : `<span class="text-[11px] text-slate-400 italic">Read-Only</span>`;
-
-                return `
-                    <tr class="hover:bg-slate-50/90 transition">
-                        <td class="py-3 px-4 whitespace-nowrap text-xs font-medium text-slate-600">${formatDateID(tx.date)}</td>
-                        <td class="py-3 px-4 font-medium text-slate-800">${escapeHTML(tx.note)}</td>
-                        <td class="py-3 px-4 whitespace-nowrap">
-                            <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold border" style="background-color: ${escapeHTML(catMeta.color)}15; color: ${escapeHTML(catMeta.color)}; border-color: ${escapeHTML(catMeta.color)}35;">
-                                <span>${escapeHTML(catMeta.icon)}</span>
-                                <span>${escapeHTML(tx.category)}</span>
-                            </span>
-                        </td>
-                        <td class="py-3 px-4 whitespace-nowrap text-xs text-slate-500">${escapeHTML(tx.method || 'Tunai')}</td>
-                        <td class="py-3 px-4 text-right whitespace-nowrap font-semibold text-emerald-600">
-                            ${isIncome ? formatRupiah(amt) : '-'}
-                        </td>
-                        <td class="py-3 px-4 text-right whitespace-nowrap font-semibold text-rose-600">
-                            ${!isIncome ? formatRupiah(amt) : '-'}
-                        </td>
-                        <td class="py-3 px-4 text-right whitespace-nowrap font-bold ${balClass}">
-                            ${formatRupiah(tx.runningBalance)}
-                        </td>
-                        <td class="py-3 px-4 text-center whitespace-nowrap">
-                            ${actionButtons}
-                        </td>
-                    </tr>
-                `;
-            }).join('');
-
-            document.getElementById('foot-income').textContent = formatRupiah(filterIncome);
-            document.getElementById('foot-expense').textContent = formatRupiah(filterExpense);
-            document.getElementById('foot-balance').textContent = formatRupiah(filterIncome - filterExpense);
-
-            if (window.lucide) {
-                lucide.createIcons({ nodes: [tbody] });
-            }
-
-            if (editable) {
-                tbody.querySelectorAll('.edit-tx-btn').forEach(btn => {
-                    btn.addEventListener('click', () => startEditTransaction(btn.getAttribute('data-id')));
-                });
-                tbody.querySelectorAll('.delete-tx-btn').forEach(btn => {
-                    btn.addEventListener('click', () => confirmDeleteTransaction(btn.getAttribute('data-id')));
-                });
+            if (activeRoom) {
+                saveLocalRoomSnapshot();
+                const shareUrl = getRoomShareUrl(activeRoom.code);
+                const shareUrlInput = document.getElementById('modal-share-url-input');
+                const openNewTabLink = document.getElementById('modal-open-newtab-link');
+                if (shareUrlInput) shareUrlInput.value = shareUrl;
+                if (openNewTabLink) openNewTabLink.href = shareUrl;
             }
         }
 
-        function renderChart(allWithBalance) {
+        function renderChart() {
             const canvas = document.getElementById('cashflow-chart');
             const emptyState = document.getElementById('chart-empty-state');
             if (!canvas || typeof Chart === 'undefined') return;
 
-            if (allWithBalance.length === 0) {
+            const filtered = getProcessedTransactions();
+            if (filtered.length === 0) {
                 canvas.classList.add('hidden');
                 emptyState.classList.remove('hidden');
-                if (cashflowChart) {
-                    cashflowChart.destroy();
-                    cashflowChart = null;
+                if (chartInstance) {
+                    chartInstance.destroy();
+                    chartInstance = null;
                 }
                 return;
             }
@@ -2018,31 +2258,30 @@
             canvas.classList.remove('hidden');
             emptyState.classList.add('hidden');
 
-            if (cashflowChart) {
-                cashflowChart.destroy();
-                cashflowChart = null;
+            if (chartInstance) {
+                chartInstance.destroy();
+                chartInstance = null;
             }
 
             const ctx = canvas.getContext('2d');
 
             if (chartMode === 'bar') {
-                // Kelompokkan berdasarkan tanggal (maksimal 12 tanggal terakhir)
-                const byDate = new Map();
-                allWithBalance.forEach(tx => {
-                    if (!byDate.has(tx.date)) {
-                        byDate.set(tx.date, { income: 0, expense: 0 });
+                const dateMap = new Map();
+                filtered.forEach(tx => {
+                    if (!dateMap.has(tx.date)) {
+                        dateMap.set(tx.date, { income: 0, expense: 0 });
                     }
-                    const entry = byDate.get(tx.date);
-                    if (tx.type === 'income') entry.income += Number(tx.amount) || 0;
-                    else entry.expense += Number(tx.amount) || 0;
+                    const entry = dateMap.get(tx.date);
+                    if (tx.type === 'income') entry.income += tx.amount;
+                    else entry.expense += tx.amount;
                 });
 
-                const dates = Array.from(byDate.keys()).slice(-12);
-                const labels = dates.map(d => formatDateID(d));
-                const incomeData = dates.map(d => byDate.get(d).income);
-                const expenseData = dates.map(d => byDate.get(d).expense);
+                const sortedDates = Array.from(dateMap.keys()).sort();
+                const labels = sortedDates.map(d => formatDateID(d));
+                const incomeData = sortedDates.map(d => dateMap.get(d).income);
+                const expenseData = sortedDates.map(d => dateMap.get(d).expense);
 
-                cashflowChart = new Chart(ctx, {
+                chartInstance = new Chart(ctx, {
                     type: 'bar',
                     data: {
                         labels,
@@ -2051,13 +2290,15 @@
                                 label: 'Uang Masuk',
                                 data: incomeData,
                                 backgroundColor: '#10b981',
-                                borderRadius: 6
+                                borderRadius: 6,
+                                maxBarThickness: 32
                             },
                             {
                                 label: 'Uang Keluar',
                                 data: expenseData,
                                 backgroundColor: '#f43f5e',
-                                borderRadius: 6
+                                borderRadius: 6,
+                                maxBarThickness: 32
                             }
                         ]
                     },
@@ -2067,51 +2308,56 @@
                         plugins: {
                             legend: {
                                 position: 'top',
-                                labels: { boxWidth: 12, font: { family: 'Inter', size: 12 } }
+                                labels: { usePointStyle: true, boxWidth: 8, font: { family: 'Inter', size: 12 } }
                             },
                             tooltip: {
                                 callbacks: {
-                                    label: (context) => `${context.dataset.label}: ${formatRupiah(context.raw)}`
+                                    label: (context) => `${context.dataset.label}: ${formatRupiah(context.parsed.y)}`
                                 }
                             }
                         },
                         scales: {
+                            x: {
+                                grid: { display: false },
+                                ticks: { font: { family: 'Inter', size: 11 } }
+                            },
                             y: {
                                 beginAtZero: true,
+                                grid: { color: '#f1f5f9' },
                                 ticks: {
                                     font: { family: 'Inter', size: 11 },
-                                    callback: (val) => 'Rp ' + Number(val).toLocaleString('id-ID')
+                                    callback: (val) => formatRupiah(val)
                                 }
-                            },
-                            x: {
-                                ticks: { font: { family: 'Inter', size: 11 } }
                             }
                         }
                     }
                 });
             } else {
-                // Proporsi per kategori (prioritas uang keluar, jika kosong gunakan uang masuk)
-                const expenseTxs = allWithBalance.filter(tx => tx.type === 'expense');
-                const targetTxs = expenseTxs.length > 0 ? expenseTxs : allWithBalance;
-                const targetType = expenseTxs.length > 0 ? 'expense' : 'income';
+                const expenseTx = filtered.filter(t => t.type === 'expense');
+                const sourceTx = expenseTx.length > 0 ? expenseTx : filtered;
+                const catMap = new Map();
 
-                const byCat = new Map();
-                targetTxs.forEach(tx => {
-                    const key = tx.category || 'Lainnya';
-                    byCat.set(key, (byCat.get(key) || 0) + (Number(tx.amount) || 0));
+                sourceTx.forEach(tx => {
+                    const key = `${tx.type}::${tx.category}`;
+                    if (!catMap.has(key)) {
+                        const meta = getCategoryMeta(tx.type, tx.category);
+                        catMap.set(key, {
+                            label: `${meta.icon} ${tx.category}`,
+                            total: 0,
+                            color: meta.color
+                        });
+                    }
+                    catMap.get(key).total += tx.amount;
                 });
 
-                const labels = Array.from(byCat.keys());
-                const values = labels.map(k => byCat.get(k));
-                const bgColors = labels.map(k => getCategoryMeta(targetType, k).color);
-
-                cashflowChart = new Chart(ctx, {
+                const entries = Array.from(catMap.values()).sort((a, b) => b.total - a.total);
+                chartInstance = new Chart(ctx, {
                     type: 'doughnut',
                     data: {
-                        labels,
+                        labels: entries.map(e => e.label),
                         datasets: [{
-                            data: values,
-                            backgroundColor: bgColors,
+                            data: entries.map(e => e.total),
+                            backgroundColor: entries.map(e => e.color),
                             borderWidth: 2,
                             borderColor: '#ffffff'
                         }]
@@ -2123,11 +2369,11 @@
                         plugins: {
                             legend: {
                                 position: 'right',
-                                labels: { boxWidth: 12, font: { family: 'Inter', size: 11 } }
+                                labels: { usePointStyle: true, boxWidth: 10, font: { family: 'Inter', size: 12 } }
                             },
                             tooltip: {
                                 callbacks: {
-                                    label: (context) => `${context.label}: ${formatRupiah(context.raw)}`
+                                    label: (context) => `${context.label}: ${formatRupiah(context.parsed)}`
                                 }
                             }
                         }
@@ -2137,12 +2383,13 @@
         }
 
         // ==========================================
-        // 6. FORM TRANSAKSI (TAMBAH, EDIT, HAPUS)
+        // 7. FORM TRANSAKSI & DATA CONTOH
         // ==========================================
-        function setFormTransactionType(type) {
-            document.getElementById('tx-type').value = type;
+        function setTransactionFormType(type) {
+            const txTypeInput = document.getElementById('tx-type');
             const btnIn = document.getElementById('btn-type-income');
             const btnOut = document.getElementById('btn-type-expense');
+            txTypeInput.value = type;
 
             if (type === 'income') {
                 btnIn.className = 'py-2.5 px-3 rounded-lg text-sm font-semibold flex items-center justify-center gap-1.5 transition bg-emerald-600 text-white shadow-sm';
@@ -2159,23 +2406,20 @@
             if (!tx) return;
 
             document.getElementById('edit-id').value = tx.id;
-            setFormTransactionType(tx.type);
-            document.getElementById('tx-amount').value = formatNumberInput(tx.amount);
+            setTransactionFormType(tx.type);
+            document.getElementById('tx-amount').value = formatRibuanInput(tx.amount);
             document.getElementById('tx-date').value = tx.date;
             renderCategorySelectOptions(tx.category);
             document.getElementById('tx-method').value = tx.method || 'Tunai';
             document.getElementById('tx-note').value = tx.note;
 
             document.getElementById('form-heading').innerHTML = `
-                <i data-lucide="edit-3" class="w-5 h-5 text-amber-600"></i>
-                <span>Ubah Transaksi</span>
+                <i data-lucide="pencil" class="w-5 h-5 text-amber-600"></i>
+                <span>Edit Transaksi</span>
             `;
             document.getElementById('submit-btn-text').textContent = 'Perbarui Transaksi';
             document.getElementById('cancel-edit-btn').classList.remove('hidden');
-
-            if (window.lucide) {
-                lucide.createIcons({ nodes: [document.getElementById('form-heading')] });
-            }
+            if (window.lucide) lucide.createIcons();
 
             document.getElementById('transaction-form-card').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
         }
@@ -2184,154 +2428,89 @@
             document.getElementById('edit-id').value = '';
             document.getElementById('tx-amount').value = '';
             document.getElementById('tx-date').value = getTodayISO();
+            document.getElementById('tx-method').value = 'Tunai';
             document.getElementById('tx-note').value = '';
+
             document.getElementById('form-heading').innerHTML = `
                 <i data-lucide="plus-circle" class="w-5 h-5 text-brand-600"></i>
                 <span>Catat Transaksi</span>
             `;
             document.getElementById('submit-btn-text').textContent = 'Simpan Transaksi';
             document.getElementById('cancel-edit-btn').classList.add('hidden');
-
-            if (window.lucide) {
-                lucide.createIcons({ nodes: [document.getElementById('form-heading')] });
-            }
-        }
-
-        function confirmDeleteTransaction(id) {
-            const tx = transactions.find(t => t.id === id);
-            if (!tx) return;
-            openConfirmModal(
-                'Hapus Transaksi?',
-                `Yakin ingin menghapus "${tx.note}" (${formatRupiah(tx.amount)})?`,
-                async () => {
-                    await deleteTransactionFromCloud(id);
-                    if (document.getElementById('edit-id').value === id) {
-                        resetTransactionForm();
-                    }
-                    showToast('Transaksi berhasil dihapus.');
-                }
-            );
+            if (window.lucide) lucide.createIcons();
         }
 
         async function seedSampleData() {
-            const today = getTodayISO();
-            const d = new Date();
-            const prevDay = (daysAgo) => {
-                const copy = new Date(d.getTime() - daysAgo * 86400000);
-                const offset = copy.getTimezoneOffset() * 60000;
-                return new Date(copy.getTime() - offset).toISOString().split('T')[0];
+            const today = new Date();
+            const daysAgo = (n) => {
+                const d = new Date(today);
+                d.setDate(d.getDate() - n);
+                const offset = d.getTimezoneOffset();
+                return new Date(d.getTime() - offset * 60000).toISOString().split('T')[0];
             };
 
+            const now = Date.now();
             const samples = [
-                {
-                    id: `tx_${Date.now()}_1`,
-                    type: 'income',
-                    amount: 5000000,
-                    date: prevDay(4),
-                    category: categories.masuk[2]?.name || 'Modal',
-                    method: 'Transfer Bank',
-                    note: 'Modal Awal Kas Usaha',
-                    createdAt: Date.now() - 4000
-                },
-                {
-                    id: `tx_${Date.now()}_2`,
-                    type: 'expense',
-                    amount: 1450000,
-                    date: prevDay(3),
-                    category: categories.keluar[0]?.name || 'Belanja Stok',
-                    method: 'Transfer Bank',
-                    note: 'Pembelian Stok Bahan Utama',
-                    createdAt: Date.now() - 3000
-                },
-                {
-                    id: `tx_${Date.now()}_3`,
-                    type: 'income',
-                    amount: 2350000,
-                    date: prevDay(2),
-                    category: categories.masuk[1]?.name || 'Usaha / Penjualan',
-                    method: 'QRIS / E-Wallet',
-                    note: 'Penjualan Harian Paket Produk',
-                    createdAt: Date.now() - 2000
-                },
-                {
-                    id: `tx_${Date.now()}_4`,
-                    type: 'expense',
-                    amount: 275000,
-                    date: prevDay(1),
-                    category: categories.keluar[3]?.name || 'Tagihan',
-                    method: 'QRIS / E-Wallet',
-                    note: 'Token Listrik & Internet Toko',
-                    createdAt: Date.now() - 1000
-                },
-                {
-                    id: `tx_${Date.now()}_5`,
-                    type: 'income',
-                    amount: 1800000,
-                    date: today,
-                    category: categories.masuk[1]?.name || 'Usaha / Penjualan',
-                    method: 'Tunai',
-                    note: 'Penjualan Tunai Hari Ini',
-                    createdAt: Date.now()
-                }
+                { id: `tx_${now}_1`, type: 'income', amount: 5000000, date: daysAgo(12), category: categories.masuk[0]?.name || 'Gaji / Upah', method: 'Transfer Bank', note: 'Pemasukan Utama / Gaji Bulanan', createdAt: now + 1 },
+                { id: `tx_${now}_2`, type: 'expense', amount: 1250000, date: daysAgo(10), category: categories.keluar[0]?.name || 'Belanja Stok', method: 'Transfer Bank', note: 'Belanja Kebutuhan & Stok Awal', createdAt: now + 2 },
+                { id: `tx_${now}_3`, type: 'expense', amount: 350000, date: daysAgo(8), category: categories.keluar[3]?.name || 'Tagihan', method: 'QRIS / E-Wallet', note: 'Pembayaran Listrik & Internet', createdAt: now + 3 },
+                { id: `tx_${now}_4`, type: 'income', amount: 1750000, date: daysAgo(6), category: categories.masuk[1]?.name || 'Usaha / Penjualan', method: 'QRIS / E-Wallet', note: 'Hasil Penjualan Minggu Ini', createdAt: now + 4 },
+                { id: `tx_${now}_5`, type: 'expense', amount: 240000, date: daysAgo(4), category: categories.keluar[1]?.name || 'Makan & Minum', method: 'Tunai', note: 'Konsumsi Harian & Rapat', createdAt: now + 5 },
+                { id: `tx_${now}_6`, type: 'expense', amount: 180000, date: daysAgo(2), category: categories.keluar[2]?.name || 'Transportasi', method: 'QRIS / E-Wallet', note: 'BBM & Ongkos Pengiriman', createdAt: now + 6 },
+                { id: `tx_${now}_7`, type: 'income', amount: 850000, date: daysAgo(0), category: categories.masuk[3]?.name || 'Bonus / Komisi', method: 'Transfer Bank', note: 'Komisi Proyek Selesai', createdAt: now + 7 }
             ];
 
             await batchSaveTransactionsToCloud(samples);
-            showToast('5 transaksi contoh berhasil dimuat.');
+            showToast('7 data transaksi contoh berhasil dimuat!');
         }
 
         // ==========================================
-        // 7. INTEGRASI SPREADSHEET (EXCEL, CSV, SHEETS)
+        // 8. EXPORT & INTEGRASI SPREADSHEET
         // ==========================================
-        function getExportRows() {
-            const { allWithBalance } = computeTransactionsWithBalance();
-            return allWithBalance.map((tx, idx) => {
-                const isIncome = tx.type === 'income';
-                const amt = Number(tx.amount) || 0;
-                return [
-                    idx + 1,
-                    tx.date,
-                    tx.note,
-                    tx.category,
-                    tx.method || 'Tunai',
-                    isIncome ? 'Uang Masuk' : 'Uang Keluar',
-                    isIncome ? amt : 0,
-                    !isIncome ? amt : 0,
-                    tx.runningBalance
-                ];
-            });
+        function buildExportRows() {
+            const filtered = getProcessedTransactions();
+            return filtered.map((tx, idx) => [
+                idx + 1,
+                tx.date,
+                tx.note,
+                tx.category,
+                tx.method || 'Tunai',
+                tx.type === 'income' ? 'Uang Masuk' : 'Uang Keluar',
+                tx.type === 'income' ? tx.amount : 0,
+                tx.type === 'expense' ? tx.amount : 0,
+                tx.runningBalance
+            ]);
         }
 
         function copyTableForGoogleSheets() {
-            const rows = getExportRows();
+            const rows = buildExportRows();
             if (rows.length === 0) {
-                showToast('Belum ada data transaksi untuk disalin.', 'error');
+                showToast('Tidak ada data transaksi untuk disalin.', 'error');
                 return;
             }
-            const header = ['No', 'Tanggal', 'Keterangan', 'Kategori', 'Metode Pembayaran', 'Jenis', 'Uang Masuk', 'Uang Keluar', 'Saldo Berjalan'];
-            const tsvLines = [
-                header.join('\t'),
-                ...rows.map(r => r.map(cell => String(cell).replace(/\t|\n|\r/g, ' ')).join('\t'))
-            ];
-            copyToClipboard(
-                tsvLines.join('\n'),
-                'Tabel tersalin! Buka Google Sheets, klik sel A1 lalu tekan Ctrl+V.'
-            );
+            const headers = ['No', 'Tanggal', 'Keterangan', 'Kategori', 'Metode Pembayaran', 'Jenis', 'Uang Masuk', 'Uang Keluar', 'Saldo Berjalan'];
+            const allRows = [headers, ...rows];
+            const tsv = allRows.map(row =>
+                row.map(cell => String(cell ?? '').replace(/[\t\r\n]+/g, ' ')).join('\t')
+            ).join('\n');
+
+            copyTextToClipboard(tsv, 'Tabel disalin! Buka Google Sheets, klik sel A1, lalu tekan Ctrl+V.');
         }
 
-        function exportToExcel() {
-            const rows = getExportRows();
+        function exportToExcelXlsx() {
+            const rows = buildExportRows();
             if (rows.length === 0) {
-                showToast('Belum ada data transaksi untuk diexport.', 'error');
+                showToast('Tidak ada data transaksi untuk di-export.', 'error');
                 return;
             }
 
             if (typeof XLSX === 'undefined') {
-                showToast('Library Excel belum siap. Coba export format CSV.', 'error');
+                exportToCsv(';');
                 return;
             }
 
-            const header = ['No', 'Tanggal', 'Keterangan', 'Kategori', 'Metode Pembayaran', 'Jenis', 'Uang Masuk', 'Uang Keluar', 'Saldo Berjalan'];
-            const wsData = [header, ...rows];
+            const headers = ['No', 'Tanggal', 'Keterangan', 'Kategori', 'Metode Pembayaran', 'Jenis', 'Uang Masuk (Rp)', 'Uang Keluar (Rp)', 'Saldo Berjalan (Rp)'];
+            const wsData = [headers, ...rows];
             const ws = XLSX.utils.aoa_to_sheet(wsData);
             ws['!cols'] = [
                 { wch: 5 },
@@ -2340,27 +2519,27 @@
                 { wch: 20 },
                 { wch: 18 },
                 { wch: 14 },
-                { wch: 16 },
-                { wch: 16 },
-                { wch: 18 }
+                { wch: 18 },
+                { wch: 18 },
+                { wch: 20 }
             ];
 
             const wb = XLSX.utils.book_new();
             XLSX.utils.book_append_sheet(wb, ws, 'Buku Kas');
-            const fileName = `Laporan_KasKu_${getTodayISO()}.xlsx`;
-            XLSX.writeFile(wb, fileName);
-            showToast(`File ${fileName} berhasil diunduh!`);
+            const filename = `Laporan_KasKu_${getTodayISO()}.xlsx`;
+            XLSX.writeFile(wb, filename);
+            showToast(`File ${filename} berhasil diunduh!`);
         }
 
-        function exportToCSV(delimiter = ',') {
-            const rows = getExportRows();
+        function exportToCsv(delimiter = ',') {
+            const rows = buildExportRows();
             if (rows.length === 0) {
-                showToast('Belum ada data transaksi untuk diexport.', 'error');
+                showToast('Tidak ada data transaksi untuk di-export.', 'error');
                 return;
             }
 
-            const header = ['No', 'Tanggal', 'Keterangan', 'Kategori', 'Metode Pembayaran', 'Jenis', 'Uang Masuk', 'Uang Keluar', 'Saldo Berjalan'];
-            const escapeCSV = (val) => {
+            const headers = ['No', 'Tanggal', 'Keterangan', 'Kategori', 'Metode Pembayaran', 'Jenis', 'Uang Masuk', 'Uang Keluar', 'Saldo Berjalan'];
+            const escapeCsvCell = (val) => {
                 const str = String(val ?? '');
                 if (str.includes(delimiter) || str.includes('"') || str.includes('\n')) {
                     return `"${str.replace(/"/g, '""')}"`;
@@ -2368,39 +2547,32 @@
                 return str;
             };
 
-            const csvContent = '\uFEFF' + [
-                header.map(escapeCSV).join(delimiter),
-                ...rows.map(r => r.map(escapeCSV).join(delimiter))
-            ].join('\r\n');
+            const csvContent = '\uFEFF' + [headers, ...rows]
+                .map(r => r.map(escapeCsvCell).join(delimiter))
+                .join('\r\n');
 
             const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
             const url = URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url;
-            a.download = `Laporan_KasKu_${getTodayISO()}.csv`;
-            document.body.appendChild(a);
-            a.click();
-            document.body.removeChild(a);
+            const link = document.createElement('a');
+            link.href = url;
+            link.download = `Laporan_KasKu_${getTodayISO()}.csv`;
+            document.body.appendChild(link);
+            link.click();
+            document.body.removeChild(link);
             URL.revokeObjectURL(url);
-            showToast('File CSV berhasil diunduh!');
+            showToast(`File CSV (${delimiter === ';' ? 'Titik Koma' : 'Koma'}) berhasil diunduh!`);
         }
 
-        async function syncToWebhook() {
-            const webhookUrl = document.getElementById('webhook-url-input').value.trim();
+        async function syncToGoogleAppsScript() {
+            const webhookUrl = (document.getElementById('webhook-url-input').value || settings.webhookUrl || '').trim();
             if (!webhookUrl) {
-                showToast('Masukkan URL Google Apps Script terlebih dahulu.', 'error');
-                return;
-            }
-            const rows = getExportRows();
-            if (rows.length === 0) {
-                showToast('Tidak ada data transaksi untuk dikirim.', 'error');
+                showToast('Masukkan URL Web App Google Apps Script terlebih dahulu.', 'error');
                 return;
             }
 
+            const rows = buildExportRows();
             const btn = document.getElementById('sync-now-btn');
-            const origHTML = btn.innerHTML;
             btn.disabled = true;
-            btn.innerHTML = '<span>Mengirim...</span>';
 
             try {
                 await fetch(webhookUrl, {
@@ -2409,41 +2581,19 @@
                     headers: { 'Content-Type': 'text/plain;charset=utf-8' },
                     body: JSON.stringify({ rows })
                 });
-                showToast('Data berhasil dikirim ke Google Sheets!');
+                showToast(`Permintaan sinkronisasi (${rows.length} baris) terkirim ke Google Sheets!`);
             } catch (err) {
                 console.error('Webhook sync error:', err);
-                showToast('Gagal mengirim ke Google Apps Script.', 'error');
+                showToast('Gagal menghubungi URL Google Apps Script.', 'error');
             } finally {
                 btn.disabled = false;
-                btn.innerHTML = origHTML;
             }
         }
 
-        function parseImportedDate(raw) {
-            if (!raw) return getTodayISO();
-            if (typeof raw === 'number') {
-                // Serial date Excel
-                const utcDays = Math.floor(raw - 25569);
-                const dateObj = new Date(utcDays * 86400 * 1000);
-                if (!isNaN(dateObj.getTime())) {
-                    return dateObj.toISOString().split('T')[0];
-                }
-            }
-            const str = String(raw).trim();
-            if (/^\d{4}-\d{2}-\d{2}$/.test(str)) return str;
-            const slashMatch = str.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/);
-            if (slashMatch) {
-                const d = slashMatch[1].padStart(2, '0');
-                const m = slashMatch[2].padStart(2, '0');
-                return `${slashMatch[3]}-${m}-${d}`;
-            }
-            return getTodayISO();
-        }
-
-        function handleImportFile(file) {
+        function handleImportSpreadsheetFile(file) {
             if (!file) return;
             if (typeof XLSX === 'undefined') {
-                showToast('Library pembaca spreadsheet belum siap.', 'error');
+                showToast('Library pembaca Excel belum siap. Coba muat ulang halaman.', 'error');
                 return;
             }
 
@@ -2451,132 +2601,130 @@
             reader.onload = async (e) => {
                 try {
                     const data = new Uint8Array(e.target.result);
-                    const wb = XLSX.read(data, { type: 'array' });
-                    const firstSheet = wb.Sheets[wb.SheetNames[0]];
+                    const workbook = XLSX.read(data, { type: 'array' });
+                    const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
                     const jsonRows = XLSX.utils.sheet_to_json(firstSheet, { defval: '' });
 
-                    if (jsonRows.length === 0) {
-                        showToast('File spreadsheet kosong atau format tidak terbaca.', 'error');
+                    if (!jsonRows || jsonRows.length === 0) {
+                        showToast('File kosong atau format tidak terbaca.', 'error');
                         return;
                     }
 
-                    const importedTxs = [];
-                    let catUpdated = false;
+                    const now = Date.now();
+                    const importedTx = [];
+                    let newCatAdded = false;
 
                     jsonRows.forEach((row, idx) => {
                         const keys = Object.keys(row);
                         const findVal = (candidates) => {
-                            const key = keys.find(k => candidates.some(c => k.toLowerCase().includes(c)));
-                            return key ? row[key] : '';
+                            const foundKey = keys.find(k => candidates.some(c => k.toLowerCase().trim().includes(c)));
+                            return foundKey ? row[foundKey] : '';
                         };
 
-                        const rawIn = parseFormattedNumber(findVal(['uang masuk', 'masuk', 'income', 'debit']));
-                        const rawOut = parseFormattedNumber(findVal(['uang keluar', 'keluar', 'expense', 'kredit']));
-                        const rawNominal = parseFormattedNumber(findVal(['nominal', 'jumlah', 'amount']));
-                        const rawJenis = String(findVal(['jenis', 'type'])).toLowerCase();
+                        const rawDate = String(findVal(['tanggal', 'date', 'tgl']) || getTodayISO()).trim();
+                        const parsedDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : getTodayISO();
+                        const note = String(findVal(['keterangan', 'deskripsi', 'catatan', 'note', 'uraian']) || `Import Baris ${idx + 1}`).trim();
+                        const category = String(findVal(['kategori', 'category']) || 'Lainnya').trim();
+                        const method = String(findVal(['metode', 'method', 'pembayaran']) || 'Tunai').trim();
+
+                        const parseNum = (v) => {
+                            if (typeof v === 'number') return Math.abs(v);
+                            const clean = String(v || '').replace(/[^\d.-]/g, '');
+                            return Math.abs(Number(clean)) || 0;
+                        };
+
+                        const masukVal = parseNum(findVal(['uang masuk', 'masuk', 'income', 'debit', 'pemasukan']));
+                        const keluarVal = parseNum(findVal(['uang keluar', 'keluar', 'expense', 'kredit', 'pengeluaran']));
 
                         let type = 'income';
                         let amount = 0;
 
-                        if (rawIn > 0) {
+                        if (masukVal > 0) {
                             type = 'income';
-                            amount = rawIn;
-                        } else if (rawOut > 0) {
+                            amount = masukVal;
+                        } else if (keluarVal > 0) {
                             type = 'expense';
-                            amount = rawOut;
-                        } else if (rawNominal > 0) {
-                            type = rawJenis.includes('keluar') || rawJenis.includes('expense') ? 'expense' : 'income';
-                            amount = rawNominal;
+                            amount = keluarVal;
+                        } else {
+                            const genericAmt = parseNum(findVal(['nominal', 'jumlah', 'amount', 'total']));
+                            const jenisStr = String(findVal(['jenis', 'type', 'tipe'])).toLowerCase();
+                            if (genericAmt > 0) {
+                                type = jenisStr.includes('keluar') || jenisStr.includes('expense') ? 'expense' : 'income';
+                                amount = genericAmt;
+                            }
                         }
 
-                        if (amount <= 0) return;
+                        if (amount > 0) {
+                            const targetList = type === 'income' ? categories.masuk : categories.keluar;
+                            if (!targetList.some(c => c.name.toLowerCase() === category.toLowerCase())) {
+                                targetList.push({
+                                    id: `cat_imp_${now}_${idx}`,
+                                    name: category,
+                                    color: type === 'income' ? '#10b981' : '#f43f5e',
+                                    icon: type === 'income' ? '💰' : '📦'
+                                });
+                                newCatAdded = true;
+                            }
 
-                        const note = String(findVal(['keterangan', 'catatan', 'deskripsi', 'note']) || `Impor Baris ${idx + 1}`).trim();
-                        const catName = String(findVal(['kategori', 'category']) || 'Lainnya').trim();
-                        const method = String(findVal(['metode', 'method', 'pembayaran']) || 'Tunai').trim();
-                        const date = parseImportedDate(findVal(['tanggal', 'date', 'tgl']));
-
-                        // Daftarkan otomatis jika kategori belum ada
-                        const targetList = type === 'income' ? categories.masuk : categories.keluar;
-                        if (!targetList.some(c => c.name.toLowerCase() === catName.toLowerCase())) {
-                            targetList.push({
-                                id: `cat_imp_${Date.now()}_${idx}`,
-                                name: catName,
-                                color: type === 'income' ? '#10b981' : '#f43f5e',
-                                icon: type === 'income' ? '💰' : '📌'
+                            importedTx.push({
+                                id: `tx_imp_${now}_${idx}`,
+                                type,
+                                amount,
+                                date: parsedDate,
+                                category,
+                                method,
+                                note,
+                                createdAt: now + idx
                             });
-                            catUpdated = true;
                         }
-
-                        importedTxs.push({
-                            id: `tx_imp_${Date.now()}_${idx}`,
-                            type,
-                            amount,
-                            date,
-                            category: catName,
-                            method,
-                            note,
-                            createdAt: Date.now() + idx
-                        });
                     });
 
-                    if (importedTxs.length === 0) {
-                        showToast('Tidak ditemukan baris nominal yang valid pada file.', 'error');
+                    if (importedTx.length === 0) {
+                        showToast('Tidak ditemukan baris nominal transaksi yang valid di file tersebut.', 'error');
                         return;
                     }
 
-                    if (catUpdated) {
+                    if (newCatAdded) {
+                        await saveCategoriesToCloud();
                         renderCategorySelectOptions();
                         renderFilterCategoryOptions();
                         renderCategoryModalList();
-                        await saveCategoriesToCloud();
                     }
 
-                    await batchSaveTransactionsToCloud(importedTxs);
+                    await batchSaveTransactionsToCloud(importedTx);
                     document.getElementById('sheets-modal').classList.add('hidden');
                     document.getElementById('sheets-modal').classList.remove('flex');
-                    showToast(`${importedTxs.length} transaksi berhasil diimpor!`);
+                    showToast(`${importedTx.length} transaksi berhasil diimpor dari file!`);
                 } catch (err) {
-                    console.error('Import file error:', err);
-                    showToast('Gagal membaca file Excel/CSV.', 'error');
+                    console.error('Import error:', err);
+                    showToast('Gagal membaca file spreadsheet. Pastikan format valid.', 'error');
                 }
             };
             reader.readAsArrayBuffer(file);
         }
 
         // ==========================================
-        // 8. INISIALISASI EVENT LISTENER & BOOTSTRAP
+        // 9. INISIALISASI EVENT LISTENER & APLIKASI
         // ==========================================
-        function setupEventListeners() {
-            // Confirm Modal
-            document.getElementById('confirm-cancel-btn').addEventListener('click', closeConfirmModal);
-            document.getElementById('confirm-ok-btn').addEventListener('click', async () => {
-                const cb = confirmCallback;
-                closeConfirmModal();
-                if (typeof cb === 'function') await cb();
-            });
+        function initEventListeners() {
+            document.getElementById('btn-type-income').addEventListener('click', () => setTransactionFormType('income'));
+            document.getElementById('btn-type-expense').addEventListener('click', () => setTransactionFormType('expense'));
 
-            // Toggle Jenis Transaksi
-            document.getElementById('btn-type-income').addEventListener('click', () => setFormTransactionType('income'));
-            document.getElementById('btn-type-expense').addEventListener('click', () => setFormTransactionType('expense'));
-
-            // Format Ribuan Otomatis pada Input Nominal
             const amountInput = document.getElementById('tx-amount');
             amountInput.addEventListener('input', (e) => {
-                e.target.value = formatNumberInput(e.target.value);
+                e.target.value = formatRibuanInput(e.target.value);
             });
 
-            // Submit Form Transaksi
             document.getElementById('transaction-form').addEventListener('submit', async (e) => {
                 e.preventDefault();
                 if (!canEditCurrentBook()) {
-                    showToast('Mode Hanya Lihat (Read-Only): Anda tidak dapat menambah transaksi.', 'error');
+                    showToast('Buku kas ini dalam mode Hanya Lihat (Read-Only).', 'error');
                     return;
                 }
 
-                const amount = parseFormattedNumber(document.getElementById('tx-amount').value);
+                const amount = parseRibuanInput(document.getElementById('tx-amount').value);
                 if (amount <= 0) {
-                    showToast('Masukkan nominal uang yang valid (lebih dari 0).', 'error');
+                    showToast('Masukkan nominal transaksi lebih dari Rp 0.', 'error');
                     return;
                 }
 
@@ -2588,8 +2736,8 @@
                     type: document.getElementById('tx-type').value,
                     amount,
                     date: document.getElementById('tx-date').value || getTodayISO(),
-                    category: document.getElementById('tx-category').value || 'Lainnya',
-                    method: document.getElementById('tx-method').value || 'Tunai',
+                    category: document.getElementById('tx-category').value,
+                    method: document.getElementById('tx-method').value,
                     note: document.getElementById('tx-note').value.trim(),
                     createdAt: existingTx ? existingTx.createdAt : Date.now()
                 };
@@ -2601,7 +2749,6 @@
 
             document.getElementById('cancel-edit-btn').addEventListener('click', resetTransactionForm);
 
-            // Seed Data & Clear All
             document.getElementById('seed-data-btn').addEventListener('click', seedSampleData);
             document.getElementById('empty-seed-btn').addEventListener('click', seedSampleData);
             document.getElementById('clear-all-btn').addEventListener('click', () => {
@@ -2609,18 +2756,30 @@
                     showToast('Buku kas sudah kosong.', 'info');
                     return;
                 }
-                openConfirmModal(
-                    'Hapus Semua Transaksi?',
-                    'Seluruh riwayat uang masuk dan uang keluar pada buku kas ini akan dihapus permanen.',
+                showConfirmModal(
+                    'Hapus Semua Transaksi',
+                    'Seluruh catatan uang masuk dan keluar di buku kas ini akan dihapus permanen. Lanjutkan?',
                     async () => {
                         await clearAllTransactionsFromCloud();
                         resetTransactionForm();
-                        showToast('Semua data transaksi berhasil dihapus.');
+                        showToast('Semua data transaksi telah dihapus.');
                     }
                 );
             });
 
-            // Filter Buku Kas
+            document.getElementById('chart-mode-bar').addEventListener('click', () => {
+                chartMode = 'bar';
+                document.getElementById('chart-mode-bar').className = 'px-3 py-1.5 rounded-lg bg-white text-slate-900 shadow-sm transition';
+                document.getElementById('chart-mode-doughnut').className = 'px-3 py-1.5 rounded-lg text-slate-600 hover:text-slate-900 transition';
+                renderChart();
+            });
+            document.getElementById('chart-mode-doughnut').addEventListener('click', () => {
+                chartMode = 'doughnut';
+                document.getElementById('chart-mode-doughnut').className = 'px-3 py-1.5 rounded-lg bg-white text-slate-900 shadow-sm transition';
+                document.getElementById('chart-mode-bar').className = 'px-3 py-1.5 rounded-lg text-slate-600 hover:text-slate-900 transition';
+                renderChart();
+            });
+
             ['filter-search', 'filter-type', 'filter-category', 'filter-date-start', 'filter-date-end'].forEach(id => {
                 const el = document.getElementById(id);
                 el.addEventListener('input', renderAll);
@@ -2634,38 +2793,23 @@
                 document.getElementById('filter-date-start').value = '';
                 document.getElementById('filter-date-end').value = '';
                 renderAll();
-                showToast('Filter pencarian direset.', 'info');
             });
 
-            // Mode Grafik (Bar vs Doughnut)
-            document.getElementById('chart-mode-bar').addEventListener('click', () => {
-                chartMode = 'bar';
-                document.getElementById('chart-mode-bar').className = 'px-3 py-1.5 rounded-lg bg-white text-slate-900 shadow-sm transition';
-                document.getElementById('chart-mode-doughnut').className = 'px-3 py-1.5 rounded-lg text-slate-600 hover:text-slate-900 transition';
-                renderAll();
-            });
-            document.getElementById('chart-mode-doughnut').addEventListener('click', () => {
-                chartMode = 'doughnut';
-                document.getElementById('chart-mode-doughnut').className = 'px-3 py-1.5 rounded-lg bg-white text-slate-900 shadow-sm transition';
-                document.getElementById('chart-mode-bar').className = 'px-3 py-1.5 rounded-lg text-slate-600 hover:text-slate-900 transition';
-                renderAll();
-            });
-
-            // Toolbar Export & CSV Dropdown
             document.getElementById('copy-sheets-btn').addEventListener('click', copyTableForGoogleSheets);
-            document.getElementById('export-xlsx-btn').addEventListener('click', exportToExcel);
+            document.getElementById('export-xlsx-btn').addEventListener('click', exportToExcelXlsx);
 
-            const csvMenu = document.getElementById('csv-dropdown-menu');
-            document.getElementById('csv-dropdown-btn').addEventListener('click', (e) => {
+            const csvDropdownBtn = document.getElementById('csv-dropdown-btn');
+            const csvDropdownMenu = document.getElementById('csv-dropdown-menu');
+            csvDropdownBtn.addEventListener('click', (e) => {
                 e.stopPropagation();
-                csvMenu.classList.toggle('hidden');
+                csvDropdownMenu.classList.toggle('hidden');
             });
-            document.addEventListener('click', () => csvMenu.classList.add('hidden'));
+            document.addEventListener('click', () => csvDropdownMenu.classList.add('hidden'));
 
-            document.getElementById('export-csv-comma-btn').addEventListener('click', () => exportToCSV(','));
-            document.getElementById('export-csv-semicolon-btn').addEventListener('click', () => exportToCSV(';'));
+            document.getElementById('export-csv-comma-btn').addEventListener('click', () => exportToCsv(','));
+            document.getElementById('export-csv-semicolon-btn').addEventListener('click', () => exportToCsv(';'));
 
-            // Modal Spreadsheet
+            // Modal Link Spreadsheet
             const sheetsModal = document.getElementById('sheets-modal');
             document.getElementById('open-sheets-modal-btn').addEventListener('click', () => {
                 document.getElementById('saved-sheet-url').value = settings.sheetUrl || '';
@@ -2680,74 +2824,57 @@
 
             document.querySelectorAll('.sheet-tab-btn').forEach(btn => {
                 btn.addEventListener('click', () => {
-                    const targetId = btn.getAttribute('data-tab');
+                    const target = btn.getAttribute('data-tab');
                     document.querySelectorAll('.sheet-tab-btn').forEach(b => {
                         b.className = 'sheet-tab-btn px-4 py-2.5 text-sm font-medium border-b-2 border-transparent text-slate-500 hover:text-slate-800 whitespace-nowrap';
                     });
                     btn.className = 'sheet-tab-btn px-4 py-2.5 text-sm font-semibold border-b-2 border-brand-600 text-brand-600 whitespace-nowrap';
 
                     document.querySelectorAll('.sheet-tab-content').forEach(c => c.classList.add('hidden'));
-                    document.getElementById(targetId).classList.remove('hidden');
+                    document.getElementById(target).classList.remove('hidden');
                 });
             });
 
             document.getElementById('save-sheet-url-btn').addEventListener('click', async () => {
                 settings.sheetUrl = document.getElementById('saved-sheet-url').value.trim();
                 await saveSettingsToCloud();
-                showToast('Link Google Spreadsheet tersimpan!');
+                showToast('Link Google Sheets berhasil disimpan!');
             });
 
-            document.getElementById('modal-copy-tsv-btn').addEventListener('click', copyTableForGoogleSheets);
-
             document.getElementById('open-saved-sheet-btn').addEventListener('click', () => {
-                const url = document.getElementById('saved-sheet-url').value.trim() || settings.sheetUrl;
+                const url = (document.getElementById('saved-sheet-url').value || settings.sheetUrl || '').trim();
                 if (!url) {
                     showToast('Simpan URL Google Sheets Anda terlebih dahulu.', 'error');
                     return;
                 }
-                window.open(url, '_blank', 'noopener,noreferrer');
+                window.open(url, '_blank', 'noopener');
             });
+
+            document.getElementById('modal-copy-tsv-btn').addEventListener('click', copyTableForGoogleSheets);
 
             document.getElementById('save-webhook-btn').addEventListener('click', async () => {
                 settings.webhookUrl = document.getElementById('webhook-url-input').value.trim();
                 await saveSettingsToCloud();
-                showToast('URL Google Apps Script tersimpan!');
+                showToast('URL Apps Script berhasil disimpan!');
             });
 
-            document.getElementById('sync-now-btn').addEventListener('click', syncToWebhook);
+            document.getElementById('sync-now-btn').addEventListener('click', syncToGoogleAppsScript);
 
             document.getElementById('copy-apps-script-btn').addEventListener('click', () => {
-                const code = document.getElementById('apps-script-code').textContent;
-                copyToClipboard(code, 'Kode Google Apps Script tersalin!');
+                const codeText = document.getElementById('apps-script-code').textContent;
+                copyTextToClipboard(codeText, 'Kode Google Apps Script berhasil disalin!');
             });
 
             document.getElementById('import-file-input').addEventListener('change', (e) => {
-                const file = e.target.files[0];
-                if (file) {
-                    handleImportFile(file);
+                if (e.target.files && e.target.files[0]) {
+                    handleImportSpreadsheetFile(e.target.files[0]);
                     e.target.value = '';
                 }
             });
 
-            // Modal Kategori Kustom
-            const catModal = document.getElementById('category-modal');
-            const openCatModal = () => {
-                activeCategoryTab = document.getElementById('tx-type').value === 'expense' ? 'keluar' : 'masuk';
-                updateCategoryModalTabs();
-                resetCategoryForm();
-                renderCategoryModalList();
-                catModal.classList.remove('hidden');
-                catModal.classList.add('flex');
-            };
-
-            document.getElementById('open-category-modal-btn').addEventListener('click', openCatModal);
-            document.getElementById('quick-manage-cat-btn').addEventListener('click', openCatModal);
-            document.getElementById('close-category-modal').addEventListener('click', () => {
-                catModal.classList.add('hidden');
-                catModal.classList.remove('flex');
-            });
-
-            function updateCategoryModalTabs() {
+            // Modal Kelola Kategori Kustom
+            const categoryModal = document.getElementById('category-modal');
+            const updateCategoryTabUI = () => {
                 const tabIn = document.getElementById('cat-tab-masuk');
                 const tabOut = document.getElementById('cat-tab-keluar');
                 if (activeCategoryTab === 'masuk') {
@@ -2757,18 +2884,33 @@
                     tabOut.className = 'py-2 px-3 rounded-lg text-xs sm:text-sm font-semibold transition bg-rose-600 text-white shadow-sm';
                     tabIn.className = 'py-2 px-3 rounded-lg text-xs sm:text-sm font-semibold transition text-slate-600 hover:text-slate-900';
                 }
-            }
+            };
+
+            const openCategoryModal = () => {
+                activeCategoryTab = document.getElementById('tx-type').value === 'expense' ? 'keluar' : 'masuk';
+                updateCategoryTabUI();
+                resetCategoryForm();
+                renderCategoryModalList();
+                categoryModal.classList.remove('hidden');
+                categoryModal.classList.add('flex');
+            };
+
+            document.getElementById('open-category-modal-btn').addEventListener('click', openCategoryModal);
+            document.getElementById('quick-manage-cat-btn').addEventListener('click', openCategoryModal);
+            document.getElementById('close-category-modal').addEventListener('click', () => {
+                categoryModal.classList.add('hidden');
+                categoryModal.classList.remove('flex');
+            });
 
             document.getElementById('cat-tab-masuk').addEventListener('click', () => {
                 activeCategoryTab = 'masuk';
-                updateCategoryModalTabs();
+                updateCategoryTabUI();
                 resetCategoryForm();
                 renderCategoryModalList();
             });
-
             document.getElementById('cat-tab-keluar').addEventListener('click', () => {
                 activeCategoryTab = 'keluar';
-                updateCategoryModalTabs();
+                updateCategoryTabUI();
                 resetCategoryForm();
                 renderCategoryModalList();
             });
@@ -2778,7 +2920,6 @@
                     document.getElementById('cat-icon-input').value = btn.getAttribute('data-emoji');
                 });
             });
-
             document.querySelectorAll('.color-swatch').forEach(btn => {
                 btn.addEventListener('click', () => {
                     document.getElementById('cat-color-input').value = btn.getAttribute('data-color');
@@ -2790,8 +2931,8 @@
             document.getElementById('category-form').addEventListener('submit', async (e) => {
                 e.preventDefault();
                 const editId = document.getElementById('cat-edit-id').value;
-                const icon = document.getElementById('cat-icon-input').value.trim() || '📌';
                 const name = document.getElementById('cat-name-input').value.trim();
+                const icon = document.getElementById('cat-icon-input').value.trim() || '📌';
                 const color = document.getElementById('cat-color-input').value || '#6366f1';
 
                 if (!name) return;
@@ -2799,29 +2940,21 @@
                 const list = activeCategoryTab === 'masuk' ? categories.masuk : categories.keluar;
 
                 if (editId) {
-                    const target = list.find(c => c.id === editId);
-                    if (target) {
-                        const oldName = target.name;
-                        target.icon = icon;
-                        target.name = name;
-                        target.color = color;
+                    const idx = list.findIndex(c => c.id === editId);
+                    if (idx >= 0) {
+                        const oldName = list[idx].name;
+                        list[idx] = { ...list[idx], name, icon, color };
 
-                        // Perbarui nama kategori pada transaksi lama jika berubah
                         if (oldName !== name) {
                             const txTypeTarget = activeCategoryTab === 'masuk' ? 'income' : 'expense';
-                            const updatedTxs = [];
-                            transactions.forEach(tx => {
-                                if (tx.type === txTypeTarget && tx.category === oldName) {
-                                    tx.category = name;
-                                    updatedTxs.push(tx);
-                                }
-                            });
-                            if (updatedTxs.length > 0) {
-                                await batchSaveTransactionsToCloud(updatedTxs);
+                            const updatedTx = transactions.filter(t => t.type === txTypeTarget && t.category === oldName);
+                            for (const tx of updatedTx) {
+                                tx.category = name;
+                                await saveTransactionToCloud(tx);
                             }
                         }
-                        showToast(`Kategori "${name}" diperbarui!`);
                     }
+                    showToast('Kategori berhasil diperbarui!');
                 } else {
                     if (list.some(c => c.name.toLowerCase() === name.toLowerCase())) {
                         showToast('Nama kategori tersebut sudah ada.', 'error');
@@ -2830,33 +2963,33 @@
                     list.push({
                         id: `cat_${Date.now()}`,
                         name,
-                        color,
-                        icon
+                        icon,
+                        color
                     });
-                    showToast(`Kategori "${name}" ditambahkan!`);
+                    showToast('Kategori baru berhasil ditambahkan!');
                 }
 
+                await saveCategoriesToCloud();
                 resetCategoryForm();
-                renderCategoryModalList();
                 renderCategorySelectOptions();
                 renderFilterCategoryOptions();
+                renderCategoryModalList();
                 renderAll();
-                await saveCategoriesToCloud();
             });
 
             document.getElementById('reset-default-categories-btn').addEventListener('click', () => {
-                openConfirmModal(
-                    'Reset Kategori ke Default?',
-                    'Daftar kategori Uang Masuk & Keluar akan dikembalikan ke pengaturan awal.',
+                showConfirmModal(
+                    'Reset Kategori Default',
+                    'Kembalikan daftar kategori Uang Masuk dan Uang Keluar ke pengaturan awal?',
                     async () => {
                         categories = JSON.parse(JSON.stringify(DEFAULT_CATEGORIES));
+                        await saveCategoriesToCloud();
                         resetCategoryForm();
-                        renderCategoryModalList();
                         renderCategorySelectOptions();
                         renderFilterCategoryOptions();
+                        renderCategoryModalList();
                         renderAll();
-                        await saveCategoriesToCloud();
-                        showToast('Kategori dikembalikan ke default.');
+                        showToast('Kategori dikembalikan ke pengaturan default.');
                     }
                 );
             });
@@ -2874,76 +3007,108 @@
                 onlineModal.classList.remove('flex');
             });
 
-            document.getElementById('online-tab-share').addEventListener('click', () => {
-                document.getElementById('online-tab-share').className = 'py-2 px-3 rounded-lg text-xs sm:text-sm font-semibold transition bg-emerald-600 text-white shadow-sm';
-                document.getElementById('online-tab-join').className = 'py-2 px-3 rounded-lg text-xs sm:text-sm font-semibold transition text-slate-600 hover:text-slate-900';
-                document.getElementById('online-panel-share').classList.remove('hidden');
-                document.getElementById('online-panel-join').classList.add('hidden');
-            });
+            const tabShare = document.getElementById('online-tab-share');
+            const tabJoin = document.getElementById('online-tab-join');
+            const panelShare = document.getElementById('online-panel-share');
+            const panelJoin = document.getElementById('online-panel-join');
 
-            document.getElementById('online-tab-join').addEventListener('click', () => {
-                document.getElementById('online-tab-join').className = 'py-2 px-3 rounded-lg text-xs sm:text-sm font-semibold transition bg-brand-600 text-white shadow-sm';
-                document.getElementById('online-tab-share').className = 'py-2 px-3 rounded-lg text-xs sm:text-sm font-semibold transition text-slate-600 hover:text-slate-900';
-                document.getElementById('online-panel-join').classList.remove('hidden');
-                document.getElementById('online-panel-share').classList.add('hidden');
+            tabShare.addEventListener('click', () => {
+                tabShare.className = 'py-2 px-3 rounded-lg text-xs sm:text-sm font-semibold transition bg-emerald-600 text-white shadow-sm';
+                tabJoin.className = 'py-2 px-3 rounded-lg text-xs sm:text-sm font-semibold transition text-slate-600 hover:text-slate-900';
+                panelShare.classList.remove('hidden');
+                panelJoin.classList.add('hidden');
+            });
+            tabJoin.addEventListener('click', () => {
+                tabJoin.className = 'py-2 px-3 rounded-lg text-xs sm:text-sm font-semibold transition bg-emerald-600 text-white shadow-sm';
+                tabShare.className = 'py-2 px-3 rounded-lg text-xs sm:text-sm font-semibold transition text-slate-600 hover:text-slate-900';
+                panelJoin.classList.remove('hidden');
+                panelShare.classList.add('hidden');
+                renderRecentRooms();
             });
 
             document.getElementById('create-online-room-form').addEventListener('submit', async (e) => {
                 e.preventDefault();
                 const roomName = document.getElementById('new-room-name').value.trim();
                 const permission = document.getElementById('new-room-permission').value;
-                const includePrivate = document.getElementById('copy-private-to-online').checked;
+                const includeData = document.getElementById('copy-private-to-online').checked;
                 if (!roomName) return;
-                await createOnlineRoom(roomName, permission, includePrivate);
+                await createOnlineRoom(roomName, permission, includeData);
             });
 
             document.getElementById('join-online-room-form').addEventListener('submit', async (e) => {
                 e.preventDefault();
-                const rawInput = document.getElementById('join-room-input').value;
-                await joinOnlineRoom(rawInput, false);
+                const rawVal = document.getElementById('join-room-input').value.trim();
+                if (!rawVal) return;
+                await joinOnlineRoom(rawVal, false);
             });
 
             document.getElementById('owner-permission-select').addEventListener('change', (e) => {
                 updateRoomPermission(e.target.value);
             });
 
-            // Tombol Salin Kode & Link Publik (Banner & Modal)
-            const copyActiveRoomCode = () => {
+            const copyCurrentCode = () => {
                 if (!activeRoom) return;
-                copyToClipboard(activeRoom.code, `Kode Ruang "${activeRoom.code}" tersalin!`);
+                copyTextToClipboard(activeRoom.code, `Kode Ruang ${activeRoom.code} berhasil disalin!`);
             };
-            const copyActiveRoomLink = () => {
+            const copyCurrentShareLink = () => {
                 if (!activeRoom) return;
-                const shareUrl = getRoomShareUrl(activeRoom.code);
-                copyToClipboard(shareUrl, 'Link Publik Mode Online tersalin! Kirimkan ke orang lain.');
+                const link = getRoomShareUrl(activeRoom.code);
+                copyTextToClipboard(link, 'Link Publik berhasil disalin! Siap dibagikan ke orang lain.');
             };
 
-            document.getElementById('banner-copy-code-btn').addEventListener('click', copyActiveRoomCode);
-            document.getElementById('modal-copy-code-btn').addEventListener('click', copyActiveRoomCode);
-            document.getElementById('banner-copy-link-btn').addEventListener('click', copyActiveRoomLink);
-            document.getElementById('modal-copy-link-btn').addEventListener('click', copyActiveRoomLink);
+            document.getElementById('modal-copy-code-btn').addEventListener('click', copyCurrentCode);
+            document.getElementById('banner-copy-code-btn').addEventListener('click', copyCurrentCode);
+            document.getElementById('modal-copy-link-btn').addEventListener('click', copyCurrentShareLink);
+            document.getElementById('banner-copy-link-btn').addEventListener('click', copyCurrentShareLink);
 
-            document.getElementById('banner-exit-online-btn').addEventListener('click', leaveOnlineRoom);
             document.getElementById('leave-online-mode-btn').addEventListener('click', () => {
                 leaveOnlineRoom();
                 onlineModal.classList.add('hidden');
                 onlineModal.classList.remove('flex');
             });
+            document.getElementById('banner-exit-online-btn').addEventListener('click', leaveOnlineRoom);
+
+            document.getElementById('save-custom-firebase-btn').addEventListener('click', () => {
+                const rawJson = document.getElementById('custom-firebase-config-input').value.trim();
+                try {
+                    const parsed = JSON.parse(rawJson);
+                    if (!parsed.projectId || !parsed.apiKey) {
+                        showToast('JSON harus memiliki minimal "apiKey" dan "projectId".', 'error');
+                        return;
+                    }
+                    localStorage.setItem(CUSTOM_FIREBASE_KEY, JSON.stringify(parsed));
+                    showToast('Konfigurasi Firebase disimpan! Memuat ulang...');
+                    setTimeout(() => window.location.reload(), 900);
+                } catch (e) {
+                    showToast('Format JSON tidak valid. Periksa kembali tanda kurung dan kutipnya.', 'error');
+                }
+            });
+
+            document.getElementById('reset-custom-firebase-btn').addEventListener('click', () => {
+                localStorage.removeItem(CUSTOM_FIREBASE_KEY);
+                document.getElementById('custom-firebase-config-input').value = '';
+                showToast('Konfigurasi Firebase kustom dihapus.', 'info');
+            });
         }
 
-        // Jalankan Inisialisasi Aplikasi
-        loadLocalBackup();
-        document.getElementById('tx-date').value = getTodayISO();
-        renderCategorySelectOptions();
-        renderFilterCategoryOptions();
-        renderCategoryModalList();
-        renderRecentRooms();
-        setupEventListeners();
-        renderAll();
-        if (window.lucide) {
-            lucide.createIcons();
+        function bootstrapApp() {
+            if (window.lucide) lucide.createIcons();
+            document.getElementById('tx-date').value = getTodayISO();
+            loadLocalBackup();
+            renderCategorySelectOptions();
+            renderFilterCategoryOptions();
+            renderCategoryModalList();
+            renderRecentRooms();
+            renderAll();
+            initEventListeners();
+            initCloudDatabase();
         }
-        initCloudDatabase();
+
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', bootstrapApp);
+        } else {
+            bootstrapApp();
+        }
     </script>
 </body>
 </html>
