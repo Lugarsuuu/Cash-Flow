@@ -366,7 +366,7 @@
                     <!-- Kotak Preview Link Publik yang Siap Dibagikan -->
                     <div class="bg-white p-3 rounded-xl border border-emerald-200/80 space-y-2">
                         <div class="flex flex-wrap items-center justify-between gap-1.5">
-                            <label for="modal-share-url-input" class="text-[11px] font-semibold text-slate-600">Link Publik Ringkas (Siap Kirim ke WhatsApp):</label>
+                            <label for="modal-share-url-input" class="text-[11px] font-semibold text-slate-600">Link Publik Real-Time (Otomatis Sinkron Tanpa Kirim Ulang):</label>
                             <div class="flex items-center gap-2.5">
                                 <button type="button" id="modal-shorten-link-btn" class="text-[11px] font-bold text-brand-600 hover:text-brand-700 flex items-center gap-1 bg-brand-50 hover:bg-brand-100 px-2 py-0.5 rounded-md transition">
                                     <i data-lucide="scissors" class="w-3 h-3"></i>
@@ -416,7 +416,29 @@
                     </label>
                     <button type="submit" class="w-full py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold transition shadow-sm flex items-center justify-center gap-2">
                         <i data-lucide="radio" class="w-4 h-4"></i>
-                        <span>Aktifkan Mode Online Sekarang</span>
+                        <span>Aktifkan Mode Online Real-Time</span>
+                    </button>
+                </form>
+
+                <!-- Info Sinkronisasi Real-Time Otomatis -->
+                <div class="p-3.5 rounded-2xl bg-emerald-50/70 border border-emerald-200/80 flex items-start gap-2.5 text-xs">
+                    <i data-lucide="zap" class="w-4 h-4 text-emerald-600 shrink-0 mt-0.5"></i>
+                    <p class="text-slate-600 leading-relaxed">
+                        <strong class="text-slate-800">Sinkronisasi Real-Time Otomatis Aktif:</strong> Setiap kali Anda menambah, mengubah, atau menghapus transaksi, layar orang lain yang membuka link Anda akan langsung terbarui secara otomatis tanpa perlu mengirim ulang link.
+                    </p>
+                </div>
+            </div>
+
+            <!-- Panel 2: Buka / Gabung Ruang Kas Orang Lain -->
+            <div id="online-panel-join" class="hidden mt-5 space-y-4">
+                <form id="join-online-room-form" class="p-4 rounded-2xl bg-slate-50 border border-slate-200/80 space-y-3.5">
+                    <div>
+                        <label for="join-room-input" class="block text-xs font-semibold text-slate-700 mb-1">Tempel Link Online atau Masukkan Kode Ruang Kas</label>
+                        <input type="text" id="join-room-input" placeholder="Tempel link https://...?live=... atau kode ruang" required class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm bg-white focus:ring-2 focus:ring-brand-500 outline-none">
+                    </div>
+                    <button type="submit" class="w-full py-2.5 px-4 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-sm font-semibold transition shadow-sm flex items-center justify-center gap-2">
+                        <i data-lucide="log-in" class="w-4 h-4"></i>
+                        <span>Buka & Pantau Real-Time</span>
                     </button>
                 </form>
 
@@ -902,8 +924,9 @@
         const appId = typeof __app_id !== 'undefined' ? __app_id : 'kasku-default-app';
         const LOCAL_STORAGE_KEY = `kasku_backup_${appId}`;
         const RECENT_ROOMS_KEY = `kasku_recent_rooms_${appId}`;
-        const CUSTOM_FIREBASE_KEY = `kasku_custom_fb_${appId}`;
         const LOCAL_ROOMS_PREFIX = `kasku_room_data_${appId}_`;
+        const JSONBLOB_API = 'https://jsonblob.com/api/jsonBlob';
+        const NTFY_BASE = 'https://ntfy.sh';
 
         // State Aplikasi & Database Cloud
         let db = null;
@@ -915,18 +938,369 @@
         let categories = JSON.parse(JSON.stringify(DEFAULT_CATEGORIES));
         let settings = { sheetUrl: '', webhookUrl: '' };
 
-        // State Mode Online (Buku Kas Bersama)
-        let activeRoom = null; // { code, name, ownerId, permission, isPortable }
+        // State Mode Online (Buku Kas Bersama Real-Time)
+        let activeRoom = null; // { code, blobId, name, ownerId, permission, mode }
         let currentShareUrl = '';
+        let shortenDebounceTimer = null;
+        const shortUrlCache = new Map();
         let recentRooms = [];
         let unsubPrivateTx = null;
         let unsubPrivateSettings = null;
         let unsubRoomDoc = null;
         let unsubRoomTx = null;
 
+        // State Real-Time Cloud Sync (JSONBlob + Ntfy WebSocket)
+        let realtimeWs = null;
+        let realtimePollTimer = null;
+        let realtimeReconnectTimer = null;
+        let lastCloudUpdatedAt = 0;
+        let isPushingCloud = false;
+
         // ==========================================
-        // 1. PORTABLE LINK (KOMPRESI RINGKAS) & ROOM HELPERS
+        // 1. REAL-TIME CLOUD SYNC & PORTABLE FALLBACK
         // ==========================================
+        function extractBlobIdFromResponse(resp) {
+            const h1 = resp.headers.get('X-JsonBlob-Id') || resp.headers.get('x-jsonblob');
+            if (h1) return h1.trim();
+            const loc = resp.headers.get('Location') || resp.headers.get('location') || '';
+            if (loc) {
+                const part = loc.split('/').filter(Boolean).pop();
+                if (part && part !== 'jsonBlob') return part.trim();
+            }
+            return '';
+        }
+
+        function stopRealtimeCloudSync() {
+            if (realtimePollTimer) {
+                clearInterval(realtimePollTimer);
+                realtimePollTimer = null;
+            }
+            if (realtimeReconnectTimer) {
+                clearTimeout(realtimeReconnectTimer);
+                realtimeReconnectTimer = null;
+            }
+            if (realtimeWs) {
+                try {
+                    realtimeWs.onclose = null;
+                    realtimeWs.onerror = null;
+                    realtimeWs.onmessage = null;
+                    realtimeWs.close();
+                } catch (e) {
+                    // Abaikan
+                }
+                realtimeWs = null;
+            }
+        }
+
+        function connectRealtimeWebSocket(blobId) {
+            if (!blobId || !activeRoom || activeRoom.blobId !== blobId) return;
+            if (realtimeWs) {
+                try {
+                    realtimeWs.onclose = null;
+                    realtimeWs.close();
+                } catch (e) {
+                    // Abaikan
+                }
+                realtimeWs = null;
+            }
+
+            try {
+                const ws = new WebSocket(`wss://ntfy.sh/kasku_rt_${encodeURIComponent(blobId)}/ws`);
+                realtimeWs = ws;
+
+                ws.onmessage = (event) => {
+                    try {
+                        const msg = JSON.parse(event.data);
+                        if (msg && msg.event === 'message') {
+                            const remoteTs = Number(msg.message) || 0;
+                            if (!remoteTs || remoteTs !== lastCloudUpdatedAt) {
+                                pullBuiltInCloudRoom(blobId, false);
+                            }
+                        }
+                    } catch (e) {
+                        pullBuiltInCloudRoom(blobId, false);
+                    }
+                };
+
+                ws.onclose = () => {
+                    if (activeRoom && activeRoom.blobId === blobId) {
+                        realtimeReconnectTimer = setTimeout(() => {
+                            connectRealtimeWebSocket(blobId);
+                        }, 3000);
+                    }
+                };
+
+                ws.onerror = () => {
+                    try { ws.close(); } catch (e) {}
+                };
+            } catch (e) {
+                // Polling interval tetap berjalan sebagai cadangan
+            }
+        }
+
+        function startRealtimeCloudSync(blobId) {
+            stopRealtimeCloudSync();
+            if (!blobId) return;
+
+            connectRealtimeWebSocket(blobId);
+
+            // Cadangan sinkronisasi otomatis setiap 3 detik agar tetap real-time di semua jaringan
+            realtimePollTimer = setInterval(() => {
+                if (activeRoom && activeRoom.blobId === blobId && !isPushingCloud) {
+                    pullBuiltInCloudRoom(blobId, false);
+                }
+            }, 3000);
+        }
+
+        async function notifyRealtimePing(blobId, timestamp) {
+            if (!blobId) return;
+            try {
+                await fetch(`${NTFY_BASE}/kasku_rt_${encodeURIComponent(blobId)}`, {
+                    method: 'POST',
+                    body: String(timestamp || Date.now())
+                });
+            } catch (e) {
+                // Abaikan jika gagal ping, polling tetap menyinkronkan
+            }
+        }
+
+        async function pullBuiltInCloudRoom(blobId, isInitial = false) {
+            if (!blobId) return false;
+            try {
+                const resp = await fetch(`${JSONBLOB_API}/${encodeURIComponent(blobId)}?_t=${Date.now()}`, {
+                    method: 'GET',
+                    cache: 'no-store',
+                    headers: { 'Accept': 'application/json' }
+                });
+                if (!resp.ok) return false;
+
+                const data = await resp.json();
+                if (!data || typeof data !== 'object') return false;
+
+                const remoteTs = Number(data.updatedAt) || 0;
+                if (!isInitial && remoteTs > 0 && remoteTs === lastCloudUpdatedAt) {
+                    return true;
+                }
+
+                lastCloudUpdatedAt = remoteTs || Date.now();
+                const roomCode = String(data.code || activeRoom?.code || generateRoomCode()).toUpperCase();
+
+                activeRoom = {
+                    code: roomCode,
+                    blobId,
+                    name: data.name || activeRoom?.name || `Buku Kas ${roomCode}`,
+                    ownerId: data.ownerId || activeRoom?.ownerId || 'cloud_owner',
+                    permission: data.permission || 'readonly',
+                    mode: 'realtime-cloud'
+                };
+
+                if (data.categories && data.categories.masuk && data.categories.keluar) {
+                    categories = data.categories;
+                    renderCategorySelectOptions();
+                    renderFilterCategoryOptions();
+                    renderCategoryModalList();
+                }
+
+                if (Array.isArray(data.transactions)) {
+                    transactions = data.transactions;
+                }
+
+                saveLocalRoomSnapshot();
+                updateOnlineModeUI();
+                renderAll();
+                updateSyncStatus('synced', `Live Real-Time: ${roomCode}`);
+                return true;
+            } catch (err) {
+                if (isInitial) {
+                    console.error('Pull cloud room error:', err);
+                }
+                return false;
+            }
+        }
+
+        async function pushBuiltInCloudRoom(mutatorFn) {
+            if (!activeRoom || !activeRoom.blobId) return false;
+            const blobId = activeRoom.blobId;
+            isPushingCloud = true;
+            updateSyncStatus('syncing', 'Menyinkronkan Real-Time...');
+
+            try {
+                // Ambil versi terbaru terlebih dahulu agar perubahan kolaborator tidak saling menimpa
+                let baseData = null;
+                try {
+                    const getResp = await fetch(`${JSONBLOB_API}/${encodeURIComponent(blobId)}?_t=${Date.now()}`, {
+                        method: 'GET',
+                        cache: 'no-store',
+                        headers: { 'Accept': 'application/json' }
+                    });
+                    if (getResp.ok) {
+                        baseData = await getResp.json();
+                    }
+                } catch (e) {
+                    // Gunakan state lokal jika gagal fetch awal
+                }
+
+                if (baseData && typeof baseData === 'object') {
+                    if (Array.isArray(baseData.transactions)) {
+                        transactions = baseData.transactions;
+                    }
+                    if (baseData.categories && baseData.categories.masuk && baseData.categories.keluar) {
+                        categories = baseData.categories;
+                    }
+                    if (baseData.permission) {
+                        activeRoom.permission = baseData.permission;
+                    }
+                    if (baseData.name) {
+                        activeRoom.name = baseData.name;
+                    }
+                }
+
+                if (typeof mutatorFn === 'function') {
+                    mutatorFn();
+                }
+
+                const nowTs = Date.now();
+                lastCloudUpdatedAt = nowTs;
+
+                const payload = {
+                    version: 1,
+                    code: activeRoom.code,
+                    name: activeRoom.name,
+                    ownerId: activeRoom.ownerId,
+                    permission: activeRoom.permission,
+                    categories,
+                    transactions,
+                    updatedAt: nowTs
+                };
+
+                const putResp = await fetch(`${JSONBLOB_API}/${encodeURIComponent(blobId)}`, {
+                    method: 'PUT',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'Accept': 'application/json'
+                    },
+                    body: JSON.stringify(payload)
+                });
+
+                if (!putResp.ok) {
+                    throw new Error(`HTTP ${putResp.status}`);
+                }
+
+                saveLocalRoomSnapshot();
+                renderCategorySelectOptions();
+                renderFilterCategoryOptions();
+                renderCategoryModalList();
+                updateOnlineModeUI();
+                renderAll();
+                updateSyncStatus('synced', `Live Real-Time: ${activeRoom.code}`);
+
+                // Kirim sinyal instan ke semua perangkat lain yang sedang membuka link
+                notifyRealtimePing(blobId, nowTs);
+                return true;
+            } catch (err) {
+                console.error('Push cloud room error:', err);
+                updateSyncStatus('error', 'Gagal Sinkronisasi Cloud');
+                showToast('Gagal menyinkronkan ke server cloud. Periksa koneksi internet.', 'error');
+                return false;
+            } finally {
+                isPushingCloud = false;
+            }
+        }
+
+        class BinaryWriter {
+            constructor() {
+                this.buf = [];
+                this.encoder = new TextEncoder();
+            }
+            writeU8(v) {
+                this.buf.push(v & 0xff);
+            }
+            writeU16(v) {
+                this.buf.push((v >>> 8) & 0xff, v & 0xff);
+            }
+            writeI16(v) {
+                this.writeU16(v & 0xffff);
+            }
+            writeU32(v) {
+                this.buf.push((v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff);
+            }
+            writeStr(s) {
+                const bytes = this.encoder.encode(String(s || ''));
+                const len = Math.min(bytes.length, 65535);
+                this.writeU16(len);
+                for (let i = 0; i < len; i++) this.buf.push(bytes[i]);
+            }
+            writeShortStr(s) {
+                const bytes = this.encoder.encode(String(s || ''));
+                const len = Math.min(bytes.length, 255);
+                this.writeU8(len);
+                for (let i = 0; i < len; i++) this.buf.push(bytes[i]);
+            }
+            writeHexColor(hex) {
+                const clean = String(hex || '#64748b').replace('#', '');
+                if (/^[0-9a-fA-F]{6}$/.test(clean)) {
+                    this.writeU8(parseInt(clean.slice(0, 2), 16));
+                    this.writeU8(parseInt(clean.slice(2, 4), 16));
+                    this.writeU8(parseInt(clean.slice(4, 6), 16));
+                } else {
+                    this.writeU8(100);
+                    this.writeU8(116);
+                    this.writeU8(139);
+                }
+            }
+            toUint8Array() {
+                return new Uint8Array(this.buf);
+            }
+        }
+
+        class BinaryReader {
+            constructor(bytes) {
+                this.bytes = bytes;
+                this.pos = 0;
+                this.decoder = new TextDecoder();
+            }
+            readU8() {
+                if (this.pos >= this.bytes.length) throw new Error('EOF');
+                return this.bytes[this.pos++];
+            }
+            readU16() {
+                const hi = this.readU8();
+                const lo = this.readU8();
+                return (hi << 8) | lo;
+            }
+            readI16() {
+                const u = this.readU16();
+                return u >= 0x8000 ? u - 0x10000 : u;
+            }
+            readU32() {
+                const b1 = this.readU8();
+                const b2 = this.readU8();
+                const b3 = this.readU8();
+                const b4 = this.readU8();
+                return ((b1 << 24) >>> 0) + (b2 << 16) + (b3 << 8) + b4;
+            }
+            readStr() {
+                const len = this.readU16();
+                if (this.pos + len > this.bytes.length) throw new Error('EOF');
+                const slice = this.bytes.subarray(this.pos, this.pos + len);
+                this.pos += len;
+                return this.decoder.decode(slice);
+            }
+            readShortStr() {
+                const len = this.readU8();
+                if (this.pos + len > this.bytes.length) throw new Error('EOF');
+                const slice = this.bytes.subarray(this.pos, this.pos + len);
+                this.pos += len;
+                return this.decoder.decode(slice);
+            }
+            readHexColor() {
+                const r = this.readU8().toString(16).padStart(2, '0');
+                const g = this.readU8().toString(16).padStart(2, '0');
+                const b = this.readU8().toString(16).padStart(2, '0');
+                return `#${r}${g}${b}`;
+            }
+        }
+
         function bytesToBase64Url(bytes) {
             let binStr = '';
             for (let i = 0; i < bytes.length; i++) {
@@ -946,8 +1320,7 @@
             return bytes;
         }
 
-        async function compressTextForUrl(str) {
-            const rawBytes = new TextEncoder().encode(str);
+        async function compressBytesDeflate(rawBytes) {
             if (typeof CompressionStream !== 'undefined') {
                 try {
                     const cs = new CompressionStream('deflate-raw');
@@ -955,30 +1328,27 @@
                     writer.write(rawBytes);
                     writer.close();
                     const compressedBuf = await new Response(cs.readable).arrayBuffer();
-                    return '1' + bytesToBase64Url(new Uint8Array(compressedBuf));
+                    return '2' + bytesToBase64Url(new Uint8Array(compressedBuf));
                 } catch (e) {
                     // Fallback jika gagal kompresi
                 }
             }
-            return '0' + bytesToBase64Url(rawBytes);
+            return '3' + bytesToBase64Url(rawBytes);
         }
 
-        async function decompressTextFromUrl(encoded) {
-            if (!encoded || encoded.length < 2) return null;
-            const mode = encoded[0];
-            const bytes = base64UrlToBytes(encoded.slice(1));
-            if (mode === '1' && typeof DecompressionStream !== 'undefined') {
+        async function decompressBytesDeflate(bytes) {
+            if (typeof DecompressionStream !== 'undefined') {
                 const ds = new DecompressionStream('deflate-raw');
                 const writer = ds.writable.getWriter();
                 writer.write(bytes);
                 writer.close();
                 const rawBuf = await new Response(ds.readable).arrayBuffer();
-                return new TextDecoder().decode(rawBuf);
+                return new Uint8Array(rawBuf);
             }
-            return new TextDecoder().decode(bytes);
+            return bytes;
         }
 
-        function buildCompactPayloadObject(txList) {
+        function encodeBinaryPayload(txList) {
             const catNames = [];
             const catColors = [];
             const catIcons = [];
@@ -1007,52 +1377,171 @@
                 return idx;
             };
 
-            // Gunakan tanggal transaksi pertama sebagai patokan selisih hari agar jauh lebih hemat karakter
             const validDates = txList.map(t => t.date).filter(d => /^\d{4}-\d{2}-\d{2}$/.test(d)).sort();
             const baseDate = validDates[0] || getTodayISO();
-            const baseMs = Date.parse(baseDate + 'T00:00:00Z') || 0;
+            const baseMs = Date.parse(baseDate + 'T00:00:00Z') || Date.UTC(2020, 0, 1);
+            const epoch2020 = Date.UTC(2020, 0, 1);
+            const baseDays = Math.max(0, Math.min(65535, Math.round((baseMs - epoch2020) / 86400000)));
 
-            const compactTx = txList.map(t => {
+            const preparedTx = txList.map(t => {
+                const isInc = t.type === 'income' ? 1 : 0;
+                const amt = Math.max(0, Math.round(Number(t.amount) || 0));
+                const isK = (amt > 0 && amt % 1000 === 0 && (amt / 1000) <= 0xffffffff) ? 1 : 0;
+                const storedAmt = isK ? (amt / 1000) : Math.min(amt, 0xffffffff);
                 const txMs = Date.parse((t.date || baseDate) + 'T00:00:00Z');
-                const dayDiff = Number.isFinite(txMs) ? Math.round((txMs - baseMs) / 86400000) : 0;
-                return [
-                    t.type === 'income' ? 1 : 0,
-                    Number(t.amount) || 0,
+                const rawDiff = Number.isFinite(txMs) ? Math.round((txMs - baseMs) / 86400000) : 0;
+                const dayDiff = Math.max(-32768, Math.min(32767, rawDiff));
+                const smallDay = (dayDiff >= 0 && dayDiff <= 255) ? 1 : 0;
+                return {
+                    flags: isInc | (isK << 1) | (smallDay << 2),
+                    storedAmt,
+                    smallDay,
                     dayDiff,
-                    getCatIdx(t.type, t.category),
-                    getMethodIdx(t.method),
-                    String(t.note || '')
-                ];
+                    catIdx: getCatIdx(t.type, t.category),
+                    methodIdx: getMethodIdx(t.method),
+                    note: String(t.note || '')
+                };
             });
 
-            return [
-                activeRoom.code,
-                activeRoom.name,
-                activeRoom.permission === 'collab' ? 1 : 0,
-                baseDate,
-                catNames,
-                catColors,
-                catIcons,
-                methodNames,
-                compactTx
-            ];
+            const w = new BinaryWriter();
+            w.writeShortStr(activeRoom.code);
+            w.writeShortStr(activeRoom.name);
+            w.writeU8(activeRoom.permission === 'collab' ? 1 : 0);
+            w.writeU16(baseDays);
+
+            w.writeU8(catNames.length);
+            for (let i = 0; i < catNames.length; i++) {
+                w.writeShortStr(catNames[i]);
+                w.writeHexColor(catColors[i]);
+                w.writeShortStr(catIcons[i]);
+            }
+
+            w.writeU8(methodNames.length);
+            for (let i = 0; i < methodNames.length; i++) {
+                w.writeShortStr(methodNames[i]);
+            }
+
+            w.writeU16(preparedTx.length);
+            for (const tx of preparedTx) {
+                w.writeU8(tx.flags);
+                w.writeU32(tx.storedAmt);
+                if (tx.smallDay) w.writeU8(tx.dayDiff);
+                else w.writeI16(tx.dayDiff);
+                w.writeU8(tx.catIdx);
+                w.writeU8(tx.methodIdx);
+                w.writeStr(tx.note);
+            }
+
+            return w.toUint8Array();
+        }
+
+        function decodeBinaryPayload(rawBytes) {
+            try {
+                const r = new BinaryReader(rawBytes);
+                const code = r.readShortStr() || generateRoomCode();
+                const name = r.readShortStr() || 'Buku Kas Online';
+                const permFlag = r.readU8();
+                const baseDays = r.readU16();
+                const baseMs = Date.UTC(2020, 0, 1) + baseDays * 86400000;
+
+                const catCount = r.readU8();
+                const catNames = [];
+                const catColors = [];
+                const catIcons = [];
+                for (let i = 0; i < catCount; i++) {
+                    catNames.push(r.readShortStr());
+                    catColors.push(r.readHexColor());
+                    catIcons.push(r.readShortStr());
+                }
+
+                const methodCount = r.readU8();
+                const methodNames = [];
+                for (let i = 0; i < methodCount; i++) {
+                    methodNames.push(r.readShortStr());
+                }
+
+                const txCount = r.readU16();
+                const rebuiltCats = { masuk: [], keluar: [] };
+                const rebuiltTx = [];
+
+                for (let i = 0; i < txCount; i++) {
+                    const flags = r.readU8();
+                    const isInc = (flags & 1) === 1;
+                    const isK = (flags & 2) === 2;
+                    const smallDay = (flags & 4) === 4;
+
+                    const rawAmt = r.readU32();
+                    const amount = isK ? rawAmt * 1000 : rawAmt;
+                    const dayDiff = smallDay ? r.readU8() : r.readI16();
+                    const catIdx = r.readU8();
+                    const methodIdx = r.readU8();
+                    const note = r.readStr();
+
+                    const dObj = new Date(baseMs + dayDiff * 86400000);
+                    const dateIso = !isNaN(dObj.getTime()) ? dObj.toISOString().split('T')[0] : getTodayISO();
+                    const catName = catNames[catIdx] || 'Lainnya';
+                    const catColor = catColors[catIdx] || (isInc ? '#10b981' : '#f43f5e');
+                    const catIcon = catIcons[catIdx] || (isInc ? '💰' : '📌');
+                    const method = methodNames[methodIdx] || 'Tunai';
+
+                    const targetList = isInc ? rebuiltCats.masuk : rebuiltCats.keluar;
+                    if (!targetList.some(c => c.name === catName)) {
+                        targetList.push({
+                            id: `cat_b_${i}_${catIdx}`,
+                            name: catName,
+                            color: catColor,
+                            icon: catIcon
+                        });
+                    }
+
+                    rebuiltTx.push({
+                        id: `tx_b_${i}`,
+                        type: isInc ? 'income' : 'expense',
+                        amount,
+                        date: dateIso,
+                        category: catName,
+                        method,
+                        note,
+                        createdAt: i + 1
+                    });
+                }
+
+                if (rebuiltCats.masuk.length === 0) rebuiltCats.masuk = JSON.parse(JSON.stringify(DEFAULT_CATEGORIES.masuk));
+                if (rebuiltCats.keluar.length === 0) rebuiltCats.keluar = JSON.parse(JSON.stringify(DEFAULT_CATEGORIES.keluar));
+
+                return {
+                    code: String(code).toUpperCase(),
+                    name,
+                    permission: permFlag === 1 ? 'collab' : 'readonly',
+                    categories: rebuiltCats,
+                    transactions: rebuiltTx
+                };
+            } catch (e) {
+                return null;
+            }
         }
 
         async function buildCompactShareUrl(code) {
             const baseUrl = `${window.location.origin}${window.location.pathname}`;
             const url = new URL(baseUrl);
 
+            // Jika menggunakan Real-Time Cloud Room (JSONBlob), link cukup ?live=<blobId> (ringkas & permanen!)
+            if (activeRoom && activeRoom.blobId) {
+                url.searchParams.set('live', activeRoom.blobId);
+                return url.toString();
+            }
+
             if (isCloudConnected || !activeRoom) {
                 url.searchParams.set('room', code);
                 return url.toString();
             }
 
-            let txSlice = transactions.slice(-150);
+            let txSlice = transactions.slice(-200);
             let encoded = '';
             while (txSlice.length >= 0) {
-                const compactArr = buildCompactPayloadObject(txSlice);
-                encoded = await compressTextForUrl(JSON.stringify(compactArr));
-                if (encoded.length <= 2500 || txSlice.length === 0) break;
+                const rawBin = encodeBinaryPayload(txSlice);
+                encoded = await compressBytesDeflate(rawBin);
+                if (encoded.length <= 2200 || txSlice.length === 0) break;
                 txSlice = txSlice.slice(Math.ceil(txSlice.length * 0.25));
             }
 
@@ -1064,33 +1553,129 @@
             return url.toString();
         }
 
-        async function refreshShareUrl(updateAddressBar = false) {
+        function shortenUrlViaJsonp(longUrl) {
+            return new Promise((resolve, reject) => {
+                const cbName = `kaskuShortenCb_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
+                const script = document.createElement('script');
+                const timer = setTimeout(() => {
+                    cleanup();
+                    reject(new Error('Timeout'));
+                }, 4500);
+
+                const cleanup = () => {
+                    clearTimeout(timer);
+                    delete window[cbName];
+                    if (script.parentNode) script.parentNode.removeChild(script);
+                };
+
+                window[cbName] = (res) => {
+                    cleanup();
+                    if (res && res.shorturl) resolve(res.shorturl);
+                    else reject(new Error(res?.errormessage || 'Gagal mempersingkat'));
+                };
+
+                script.onerror = () => {
+                    cleanup();
+                    reject(new Error('Network error'));
+                };
+
+                script.src = `https://is.gd/create.php?format=json&callback=${cbName}&url=${encodeURIComponent(longUrl)}`;
+                document.body.appendChild(script);
+            });
+        }
+
+        async function getOrCreateShortUrl(longUrl) {
+            if (!longUrl) return '';
+            if (shortUrlCache.has(longUrl)) return shortUrlCache.get(longUrl);
+            if (!longUrl.startsWith('http://') && !longUrl.startsWith('https://')) return longUrl;
+
+            try {
+                const shortUrl = await shortenUrlViaJsonp(longUrl);
+                if (shortUrl && shortUrl.startsWith('http')) {
+                    shortUrlCache.set(longUrl, shortUrl);
+                    return shortUrl;
+                }
+            } catch (e) {
+                // Fallback ke TinyURL API
+                try {
+                    const controller = new AbortController();
+                    const tid = setTimeout(() => controller.abort(), 4000);
+                    const resp = await fetch(`https://tinyurl.com/api-create.php?url=${encodeURIComponent(longUrl)}`, {
+                        signal: controller.signal
+                    });
+                    clearTimeout(tid);
+                    if (resp.ok) {
+                        const tiny = (await resp.text()).trim();
+                        if (tiny.startsWith('http')) {
+                            shortUrlCache.set(longUrl, tiny);
+                            return tiny;
+                        }
+                    }
+                } catch (e2) {
+                    // Abaikan jika offline
+                }
+            }
+            return longUrl;
+        }
+
+        async function refreshShareUrl(updateAddressBar = false, autoShorten = true) {
             if (!activeRoom) {
                 currentShareUrl = '';
                 return '';
             }
-            const url = await buildCompactShareUrl(activeRoom.code);
-            currentShareUrl = url;
+            const longUrl = await buildCompactShareUrl(activeRoom.code);
+            const cachedShort = shortUrlCache.get(longUrl);
+            currentShareUrl = cachedShort || longUrl;
 
             const shareUrlInput = document.getElementById('modal-share-url-input');
             const openNewTabLink = document.getElementById('modal-open-newtab-link');
-            if (shareUrlInput) shareUrlInput.value = url;
-            if (openNewTabLink) openNewTabLink.href = url;
+            if (shareUrlInput) shareUrlInput.value = currentShareUrl;
+            if (openNewTabLink) openNewTabLink.href = currentShareUrl;
 
             if (updateAddressBar && !isCloudConnected) {
                 try {
-                    window.history.replaceState({}, '', url);
+                    window.history.replaceState({}, '', longUrl);
                 } catch (e) {
                     // Abaikan jika history dibatasi
                 }
             }
-            return url;
+
+            if (autoShorten && !cachedShort && (longUrl.startsWith('http://') || longUrl.startsWith('https://'))) {
+                clearTimeout(shortenDebounceTimer);
+                shortenDebounceTimer = setTimeout(async () => {
+                    const shortUrl = await getOrCreateShortUrl(longUrl);
+                    if (shortUrl && shortUrl !== longUrl && activeRoom) {
+                        currentShareUrl = shortUrl;
+                        const inp = document.getElementById('modal-share-url-input');
+                        const lnk = document.getElementById('modal-open-newtab-link');
+                        if (inp) inp.value = shortUrl;
+                        if (lnk) lnk.href = shortUrl;
+                        saveRecentRoom(activeRoom);
+                    }
+                }, 250);
+            }
+
+            return currentShareUrl;
         }
 
         async function decodeCompactPortablePayload(zParam) {
             try {
-                const jsonStr = await decompressTextFromUrl(zParam);
-                if (!jsonStr) return null;
+                if (!zParam || zParam.length < 2) return null;
+                const mode = zParam[0];
+                const bytes = base64UrlToBytes(zParam.slice(1));
+
+                // Format v2 (Kompresi Biner)
+                if (mode === '2') {
+                    const rawBytes = await decompressBytesDeflate(bytes);
+                    return decodeBinaryPayload(rawBytes);
+                }
+                if (mode === '3') {
+                    return decodeBinaryPayload(bytes);
+                }
+
+                // Format v1 (Kompatibilitas tautan JSON terkompresi sebelumnya)
+                const rawBytes = mode === '1' ? await decompressBytesDeflate(bytes) : bytes;
+                const jsonStr = new TextDecoder().decode(rawBytes);
                 const arr = JSON.parse(jsonStr);
                 if (!Array.isArray(arr) || arr.length < 9) return null;
 
@@ -1160,46 +1745,15 @@
             }
         }
 
-        function shortenUrlViaJsonp(longUrl) {
-            return new Promise((resolve, reject) => {
-                const cbName = `kaskuShortenCb_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
-                const script = document.createElement('script');
-                const timer = setTimeout(() => {
-                    cleanup();
-                    reject(new Error('Timeout'));
-                }, 7000);
-
-                const cleanup = () => {
-                    clearTimeout(timer);
-                    delete window[cbName];
-                    if (script.parentNode) script.parentNode.removeChild(script);
-                };
-
-                window[cbName] = (res) => {
-                    cleanup();
-                    if (res && res.shorturl) resolve(res.shorturl);
-                    else reject(new Error(res?.errormessage || 'Gagal mempersingkat'));
-                };
-
-                script.onerror = () => {
-                    cleanup();
-                    reject(new Error('Network error'));
-                };
-
-                script.src = `https://is.gd/create.php?format=json&callback=${cbName}&url=${encodeURIComponent(longUrl)}`;
-                document.body.appendChild(script);
-            });
-        }
-
         async function shortenCurrentShareUrl() {
             if (!activeRoom) return;
             const btn = document.getElementById('modal-shorten-link-btn');
             const input = document.getElementById('modal-share-url-input');
             const openLink = document.getElementById('modal-open-newtab-link');
 
-            const longUrl = currentShareUrl || await refreshShareUrl(false);
+            const longUrl = await buildCompactShareUrl(activeRoom.code);
             if (!longUrl.startsWith('http://') && !longUrl.startsWith('https://')) {
-                showToast('Fitur persingkat link hanya aktif saat aplikasi dibuka melalui alamat web (HTTPS).', 'error');
+                showToast('Fitur persingkat link aktif saat aplikasi dibuka melalui alamat web (HTTPS).', 'error');
                 return;
             }
 
@@ -1208,29 +1762,16 @@
             btn.innerHTML = '<span>Memproses...</span>';
 
             try {
-                const shortUrl = await shortenUrlViaJsonp(longUrl);
+                shortUrlCache.delete(longUrl);
+                const shortUrl = await getOrCreateShortUrl(longUrl);
                 currentShareUrl = shortUrl;
                 if (input) input.value = shortUrl;
                 if (openLink) openLink.href = shortUrl;
-                copyTextToClipboard(shortUrl, `Link berhasil dipersingkat & disalin: ${shortUrl}`);
-            } catch (err) {
-                // Fallback ke TinyURL API jika is.gd diblokir
-                try {
-                    const resp = await fetch(`https://tinyurl.com/api-create.php?url=${encodeURIComponent(longUrl)}`);
-                    if (resp.ok) {
-                        const tiny = (await resp.text()).trim();
-                        if (tiny.startsWith('http')) {
-                            currentShareUrl = tiny;
-                            if (input) input.value = tiny;
-                            if (openLink) openLink.href = tiny;
-                            copyTextToClipboard(tiny, `Link berhasil dipersingkat & disalin: ${tiny}`);
-                            return;
-                        }
-                    }
-                } catch (e2) {
-                    // Abaikan
+                if (shortUrl !== longUrl) {
+                    copyTextToClipboard(shortUrl, `Link berhasil dipersingkat & disalin: ${shortUrl}`);
+                } else {
+                    copyTextToClipboard(longUrl, 'Layanan penyingkat sedang sibuk. Link ringkas biner disalin.');
                 }
-                showToast('Layanan penyingkat link sedang sibuk. Link ringkas standar tetap siap disalin.', 'info');
             } finally {
                 btn.disabled = false;
                 btn.innerHTML = origHtml;
@@ -1317,7 +1858,6 @@
         async function initCloudDatabase() {
             let firebaseConfig = null;
 
-            // 1. Cek konfigurasi bawaan environment
             if (typeof __firebase_config !== 'undefined' && __firebase_config) {
                 try {
                     firebaseConfig = JSON.parse(__firebase_config);
@@ -1326,21 +1866,9 @@
                 }
             }
 
-            // 2. Jika di hosting eksternal (GitHub Pages), cek konfigurasi kustom user
-            if (!firebaseConfig) {
-                try {
-                    const savedCustomFb = localStorage.getItem(CUSTOM_FIREBASE_KEY);
-                    if (savedCustomFb) {
-                        firebaseConfig = JSON.parse(savedCustomFb);
-                        const fbInput = document.getElementById('custom-firebase-config-input');
-                        if (fbInput) fbInput.value = savedCustomFb;
-                    }
-                } catch (e) {
-                    firebaseConfig = null;
-                }
-            }
-            // Cek parameter URL ?room=..., ?z=..., ?d=..., atau #data=... sejak awal
+            // Cek parameter URL ?live=..., ?room=..., ?z=..., ?d=..., atau #data=... sejak awal
             const urlParams = new URLSearchParams(window.location.search);
+            const liveBlobId = urlParams.get('live');
             const sharedRoomCode = urlParams.get('room');
             const sharedCompactData = urlParams.get('z');
             const sharedQueryData = urlParams.get('d');
@@ -1349,10 +1877,10 @@
 
             if (!firebaseConfig || !firebaseConfig.projectId) {
                 isCloudConnected = false;
-                updateSyncStatus('synced', 'Mode Lokal & Portable Link');
+                updateSyncStatus('synced', 'Cloud Real-Time Siap');
                 document.getElementById('cloud-user-id-display').textContent = `ID Perangkat: ${getLocalDeviceId()}`;
 
-                if (sharedRoomCode || hasPortableData) {
+                if (liveBlobId || sharedRoomCode || hasPortableData) {
                     await joinOnlineRoom(window.location.href, true);
                 }
                 return;
@@ -1379,7 +1907,9 @@
                 document.getElementById('cloud-user-id-display').textContent = `ID Akun: ${userId}`;
                 updateSyncStatus('synced', 'Tersimpan Otomatis di Cloud');
 
-                if (sharedRoomCode && sharedRoomCode.trim()) {
+                if (liveBlobId) {
+                    await joinOnlineRoom(window.location.href, true);
+                } else if (sharedRoomCode && sharedRoomCode.trim()) {
                     await joinOnlineRoom(window.location.href, true);
                 } else {
                     subscribePrivateData(userId);
@@ -1387,9 +1917,9 @@
             } catch (error) {
                 console.error('Cloud init error:', error);
                 isCloudConnected = false;
-                updateSyncStatus('synced', 'Mode Lokal & Portable Link');
+                updateSyncStatus('synced', 'Cloud Real-Time Siap');
                 document.getElementById('cloud-user-id-display').textContent = `ID Perangkat: ${getLocalDeviceId()}`;
-                if (sharedRoomCode || hasPortableData) {
+                if (liveBlobId || sharedRoomCode || hasPortableData) {
                     await joinOnlineRoom(window.location.href, true);
                 }
             }
@@ -1397,6 +1927,13 @@
 
         async function saveCategoriesToCloud() {
             saveLocalBackup();
+            if (activeRoom && activeRoom.blobId) {
+                const catCopy = JSON.parse(JSON.stringify(categories));
+                await pushBuiltInCloudRoom(() => {
+                    categories = catCopy;
+                });
+                return;
+            }
             if (!isCloudConnected || !db || !currentUser) {
                 saveLocalRoomSnapshot();
                 return;
@@ -1418,6 +1955,14 @@
         }
 
         async function saveTransactionToCloud(tx) {
+            if (activeRoom && activeRoom.blobId) {
+                await pushBuiltInCloudRoom(() => {
+                    const idx = transactions.findIndex(item => item.id === tx.id);
+                    if (idx >= 0) transactions[idx] = tx;
+                    else transactions.push(tx);
+                });
+                return;
+            }
             if (!isCloudConnected || !db || !currentUser) {
                 const idx = transactions.findIndex(item => item.id === tx.id);
                 if (idx >= 0) transactions[idx] = tx;
@@ -1443,6 +1988,12 @@
         }
 
         async function deleteTransactionFromCloud(txId) {
+            if (activeRoom && activeRoom.blobId) {
+                await pushBuiltInCloudRoom(() => {
+                    transactions = transactions.filter(item => item.id !== txId);
+                });
+                return;
+            }
             if (!isCloudConnected || !db || !currentUser) {
                 transactions = transactions.filter(item => item.id !== txId);
                 saveLocalBackup();
@@ -1467,6 +2018,12 @@
 
         async function batchSaveTransactionsToCloud(txList) {
             if (!txList || txList.length === 0) return;
+            if (activeRoom && activeRoom.blobId) {
+                await pushBuiltInCloudRoom(() => {
+                    transactions.push(...txList);
+                });
+                return;
+            }
             if (!isCloudConnected || !db || !currentUser) {
                 transactions.push(...txList);
                 saveLocalBackup();
@@ -1494,6 +2051,12 @@
         }
 
         async function clearAllTransactionsFromCloud() {
+            if (activeRoom && activeRoom.blobId) {
+                await pushBuiltInCloudRoom(() => {
+                    transactions = [];
+                });
+                return;
+            }
             if (!isCloudConnected || !db || !currentUser) {
                 transactions = [];
                 saveLocalBackup();
@@ -1520,7 +2083,7 @@
         }
 
         // ==========================================
-        // 3. MODE ONLINE (BUKU KAS BERSAMA PUBLIK)
+        // 3. MODE ONLINE (BUKU KAS BERSAMA REAL-TIME)
         // ==========================================
         async function createOnlineRoom(name, permission, includePrivateData) {
             const code = generateRoomCode();
@@ -1528,31 +2091,96 @@
             const currentCatSnapshot = JSON.parse(JSON.stringify(categories));
             const ownerUid = currentUser ? currentUser.uid : getLocalDeviceId();
 
-            // Jika di GitHub Pages / tanpa Cloud Server, gunakan Mode Portable Live Link
+            // Jika di GitHub Pages / hosting mandiri, langsung buat Ruang Cloud Real-Time (JSONBlob + WebSocket)
             if (!isCloudConnected || !db || !currentUser) {
-                activeRoom = {
+                updateSyncStatus('syncing', 'Membuat Ruang Real-Time...');
+                const nowTs = Date.now();
+                const roomPayload = {
+                    version: 1,
                     code,
                     name,
                     ownerId: ownerUid,
                     permission,
-                    isPortable: true
+                    categories: currentCatSnapshot,
+                    transactions: currentTxSnapshot,
+                    updatedAt: nowTs
                 };
-                transactions = currentTxSnapshot;
-                categories = currentCatSnapshot;
-                saveLocalRoomSnapshot();
-                await refreshShareUrl(true);
-                saveRecentRoom(activeRoom);
 
-                renderCategorySelectOptions();
-                renderFilterCategoryOptions();
-                renderCategoryModalList();
-                updateOnlineModeUI();
-                renderAll();
+                try {
+                    const resp = await fetch(JSONBLOB_API, {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            'Accept': 'application/json'
+                        },
+                        body: JSON.stringify(roomPayload)
+                    });
 
-                document.getElementById('online-modal').classList.add('hidden');
-                document.getElementById('online-modal').classList.remove('flex');
-                showToast(`Mode Online aktif (${code})! Link ringkas siap disalin.`);
-                return;
+                    if (!resp.ok) {
+                        throw new Error(`HTTP ${resp.status}`);
+                    }
+
+                    const blobId = extractBlobIdFromResponse(resp);
+                    if (!blobId) {
+                        throw new Error('Blob ID tidak ditemukan');
+                    }
+
+                    lastCloudUpdatedAt = nowTs;
+                    activeRoom = {
+                        code,
+                        blobId,
+                        name,
+                        ownerId: ownerUid,
+                        permission,
+                        mode: 'realtime-cloud'
+                    };
+                    transactions = currentTxSnapshot;
+                    categories = currentCatSnapshot;
+
+                    saveLocalRoomSnapshot();
+                    await refreshShareUrl(true);
+                    saveRecentRoom(activeRoom);
+                    startRealtimeCloudSync(blobId);
+
+                    renderCategorySelectOptions();
+                    renderFilterCategoryOptions();
+                    renderCategoryModalList();
+                    updateOnlineModeUI();
+                    renderAll();
+                    updateSyncStatus('synced', `Live Real-Time: ${code}`);
+
+                    document.getElementById('online-modal').classList.add('hidden');
+                    document.getElementById('online-modal').classList.remove('flex');
+                    showToast(`Mode Online Real-Time aktif (${code})! Bagikan link agar orang lain melihat pembaruan langsung.`);
+                    return;
+                } catch (err) {
+                    console.warn('Cloud room creation fallback to portable:', err);
+                    // Fallback aman jika sedang offline
+                    activeRoom = {
+                        code,
+                        name,
+                        ownerId: ownerUid,
+                        permission,
+                        isPortable: true
+                    };
+                    transactions = currentTxSnapshot;
+                    categories = currentCatSnapshot;
+                    saveLocalRoomSnapshot();
+                    await refreshShareUrl(true);
+                    saveRecentRoom(activeRoom);
+
+                    renderCategorySelectOptions();
+                    renderFilterCategoryOptions();
+                    renderCategoryModalList();
+                    updateOnlineModeUI();
+                    renderAll();
+                    updateSyncStatus('synced', 'Mode Portable (Offline)');
+
+                    document.getElementById('online-modal').classList.add('hidden');
+                    document.getElementById('online-modal').classList.remove('flex');
+                    showToast(`Mode Online aktif (${code}). Link siap dibagikan!`);
+                    return;
+                }
             }
 
             updateSyncStatus('syncing', 'Membuat Ruang Online...');
@@ -1588,21 +2216,32 @@
         async function joinOnlineRoom(rawInput, silentOnError = false) {
             const rawStr = String(rawInput || '').trim();
             let code = rawStr;
+            let liveBlobId = '';
             let compactZ = '';
             let legacyEncoded = '';
 
-            // 1. Ekstrak format baru terkompresi (?z=...)
-            if (rawStr.includes('?z=') || rawStr.includes('&z=')) {
+            // 1. Ekstrak format Real-Time Cloud (?live=<blobId> atau live:<blobId>)
+            if (rawStr.includes('?live=') || rawStr.includes('&live=')) {
+                const matchLive = rawStr.match(/[?&]live=([^&#]+)/);
+                if (matchLive) liveBlobId = decodeURIComponent(matchLive[1]);
+            } else if (/^live:/i.test(rawStr)) {
+                liveBlobId = rawStr.slice(5).trim();
+            } else if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawStr) || /^\d{15,25}$/.test(rawStr)) {
+                liveBlobId = rawStr;
+            }
+
+            // 2. Ekstrak format terkompresi (?z=...)
+            if (!liveBlobId && (rawStr.includes('?z=') || rawStr.includes('&z='))) {
                 const matchZ = rawStr.match(/[?&]z=([^&#]+)/);
                 if (matchZ) compactZ = decodeURIComponent(matchZ[1]);
             }
 
-            // 2. Ekstrak format lama (?d=... atau #data=...) untuk kompatibilitas
-            if (!compactZ && (rawStr.includes('?d=') || rawStr.includes('&d='))) {
+            // 3. Ekstrak format lama (?d=... atau #data=...) untuk kompatibilitas
+            if (!liveBlobId && !compactZ && (rawStr.includes('?d=') || rawStr.includes('&d='))) {
                 const matchD = rawStr.match(/[?&]d=([^&#]+)/);
                 if (matchD) legacyEncoded = decodeURIComponent(matchD[1]);
             }
-            if (!compactZ && !legacyEncoded && rawStr.includes('#data=')) {
+            if (!liveBlobId && !compactZ && !legacyEncoded && rawStr.includes('#data=')) {
                 const hashPart = rawStr.split('#data=')[1] || '';
                 legacyEncoded = decodeURIComponent(hashPart.split('&')[0]);
             }
@@ -1618,7 +2257,39 @@
             }
             code = code.split('#')[0].split('?')[0].toUpperCase();
 
-            // Jika tautan memakai format terkompresi baru (?z=...)
+            // Jika tautan memakai Real-Time Cloud (?live=<blobId>)
+            if (liveBlobId) {
+                cleanupSubscriptions();
+                updateSyncStatus('syncing', 'Menghubungkan Real-Time...');
+                const ok = await pullBuiltInCloudRoom(liveBlobId, true);
+                if (ok && activeRoom) {
+                    try {
+                        const url = new URL(`${window.location.origin}${window.location.pathname}`);
+                        url.searchParams.set('live', liveBlobId);
+                        window.history.replaceState({}, '', url.toString());
+                    } catch (e) {
+                        // Abaikan
+                    }
+                    await refreshShareUrl(false);
+                    saveRecentRoom(activeRoom);
+                    startRealtimeCloudSync(liveBlobId);
+
+                    document.getElementById('online-modal').classList.add('hidden');
+                    document.getElementById('online-modal').classList.remove('flex');
+                    if (!silentOnError) {
+                        showToast(`Terhubung Real-Time ke: ${activeRoom.name}`);
+                    }
+                    return;
+                } else {
+                    updateSyncStatus('synced', 'Cloud Real-Time Siap');
+                    if (!silentOnError) {
+                        showToast('Ruang Kas Real-Time tidak ditemukan atau koneksi terputus.', 'error');
+                    }
+                    return;
+                }
+            }
+
+            // Jika tautan memakai format terkompresi (?z=...)
             if (compactZ) {
                 const decodedZ = await decodeCompactPortablePayload(compactZ);
                 if (decodedZ) {
@@ -1706,6 +2377,11 @@
                     activeRoom = localSnap.room;
                     if (localSnap.categories) categories = localSnap.categories;
                     if (Array.isArray(localSnap.transactions)) transactions = localSnap.transactions;
+
+                    if (activeRoom.blobId) {
+                        await pullBuiltInCloudRoom(activeRoom.blobId, true);
+                        startRealtimeCloudSync(activeRoom.blobId);
+                    }
 
                     await refreshShareUrl(false);
                     renderCategorySelectOptions();
@@ -1806,11 +2482,14 @@
 
         function leaveOnlineRoom() {
             cleanupSubscriptions();
+            stopRealtimeCloudSync();
             activeRoom = null;
             currentShareUrl = '';
+            lastCloudUpdatedAt = 0;
 
             try {
                 const url = new URL(window.location.href);
+                url.searchParams.delete('live');
                 url.searchParams.delete('room');
                 url.searchParams.delete('z');
                 url.searchParams.delete('d');
@@ -1829,6 +2508,8 @@
 
             if (isCloudConnected && currentUser) {
                 subscribePrivateData(currentUser.uid);
+            } else {
+                updateSyncStatus('synced', 'Cloud Real-Time Siap');
             }
             showToast('Kembali ke Mode Pribadi Anda.', 'info');
         }
@@ -1838,12 +2519,24 @@
             const myId = currentUser ? currentUser.uid : getLocalDeviceId();
             if (activeRoom.ownerId !== myId) return;
 
+            if (activeRoom.blobId) {
+                await pushBuiltInCloudRoom(() => {
+                    activeRoom.permission = newPermission;
+                });
+                showToast(
+                    newPermission === 'collab'
+                        ? 'Izin diubah: Pengunjung sekarang bisa ikut mencatat secara real-time.'
+                        : 'Izin diubah: Pengunjung sekarang Hanya Lihat (Read-Only).'
+                );
+                return;
+            }
+
             if (!isCloudConnected || !db || !currentUser) {
                 activeRoom.permission = newPermission;
                 saveLocalRoomSnapshot();
                 await refreshShareUrl(true);
                 updateOnlineModeUI();
-                showToast('Izin akses diperbarui. Link publik ikut diperbarui.');
+                showToast('Izin akses diperbarui.');
                 return;
             }
 
@@ -2159,10 +2852,11 @@
         }
 
         function cleanupSubscriptions() {
+            stopRealtimeCloudSync();
             if (typeof unsubPrivateTx === 'function') { unsubPrivateTx(); unsubPrivateTx = null; }
             if (typeof unsubPrivateSettings === 'function') { unsubPrivateSettings(); unsubPrivateSettings = null; }
             if (typeof unsubRoomDoc === 'function') { unsubRoomDoc(); unsubRoomDoc = null; }
-            if (typeof unsubRoomTx === 'function') { unsubRoomTx(); unsubRoomTx = null; }
+            if (typeof unsubRoomTx === 'function') { unsubRoomTx = null; }
         }
 
         function subscribePrivateData(userId) {
@@ -2536,7 +3230,9 @@
 
             if (activeRoom) {
                 saveLocalRoomSnapshot();
-                refreshShareUrl(true);
+                if (!activeRoom.blobId) {
+                    refreshShareUrl(true);
+                }
             }
         }
 
@@ -3351,10 +4047,22 @@
                 if (!activeRoom) return;
                 copyTextToClipboard(activeRoom.code, `Kode Ruang ${activeRoom.code} berhasil disalin!`);
             };
-            const copyCurrentShareLink = () => {
+            const copyCurrentShareLink = async () => {
                 if (!activeRoom) return;
-                const link = currentShareUrl || document.getElementById('modal-share-url-input')?.value || `${window.location.origin}${window.location.pathname}?room=${encodeURIComponent(activeRoom.code)}`;
-                copyTextToClipboard(link, 'Link Publik ringkas berhasil disalin! Siap dibagikan.');
+                const longUrl = await buildCompactShareUrl(activeRoom.code);
+                let linkToCopy = currentShareUrl || shortUrlCache.get(longUrl) || longUrl;
+
+                if (linkToCopy === longUrl && (longUrl.startsWith('http://') || longUrl.startsWith('https://'))) {
+                    showToast('Mempersingkat link otomatis...', 'info');
+                    linkToCopy = await getOrCreateShortUrl(longUrl);
+                    currentShareUrl = linkToCopy;
+                    const inp = document.getElementById('modal-share-url-input');
+                    const lnk = document.getElementById('modal-open-newtab-link');
+                    if (inp) inp.value = linkToCopy;
+                    if (lnk) lnk.href = linkToCopy;
+                }
+
+                copyTextToClipboard(linkToCopy, `Link Publik pendek berhasil disalin: ${linkToCopy}`);
             };
 
             document.getElementById('modal-copy-code-btn').addEventListener('click', copyCurrentCode);
@@ -3369,28 +4077,6 @@
                 onlineModal.classList.remove('flex');
             });
             document.getElementById('banner-exit-online-btn').addEventListener('click', leaveOnlineRoom);
-
-            document.getElementById('save-custom-firebase-btn').addEventListener('click', () => {
-                const rawJson = document.getElementById('custom-firebase-config-input').value.trim();
-                try {
-                    const parsed = JSON.parse(rawJson);
-                    if (!parsed.projectId || !parsed.apiKey) {
-                        showToast('JSON harus memiliki minimal "apiKey" dan "projectId".', 'error');
-                        return;
-                    }
-                    localStorage.setItem(CUSTOM_FIREBASE_KEY, JSON.stringify(parsed));
-                    showToast('Konfigurasi Firebase disimpan! Memuat ulang...');
-                    setTimeout(() => window.location.reload(), 900);
-                } catch (e) {
-                    showToast('Format JSON tidak valid. Periksa kembali tanda kurung dan kutipnya.', 'error');
-                }
-            });
-
-            document.getElementById('reset-custom-firebase-btn').addEventListener('click', () => {
-                localStorage.removeItem(CUSTOM_FIREBASE_KEY);
-                document.getElementById('custom-firebase-config-input').value = '';
-                showToast('Konfigurasi Firebase kustom dihapus.', 'info');
-            });
         }
 
         function bootstrapApp() {
