@@ -364,13 +364,19 @@
                     </div>
 
                     <!-- Kotak Preview Link Publik yang Siap Dibagikan -->
-                    <div class="bg-white p-3 rounded-xl border border-emerald-200/80 space-y-1.5">
-                        <div class="flex items-center justify-between">
-                            <label for="modal-share-url-input" class="text-[11px] font-semibold text-slate-600">Link Publik (Siap Buka di Browser / Kirim ke WhatsApp):</label>
-                            <a id="modal-open-newtab-link" href="#" target="_blank" rel="noopener" class="text-[11px] font-semibold text-emerald-700 hover:underline flex items-center gap-1">
-                                <span>Tes Buka Link</span>
-                                <i data-lucide="external-link" class="w-3 h-3"></i>
-                            </a>
+                    <div class="bg-white p-3 rounded-xl border border-emerald-200/80 space-y-2">
+                        <div class="flex flex-wrap items-center justify-between gap-1.5">
+                            <label for="modal-share-url-input" class="text-[11px] font-semibold text-slate-600">Link Publik Ringkas (Siap Kirim ke WhatsApp):</label>
+                            <div class="flex items-center gap-2.5">
+                                <button type="button" id="modal-shorten-link-btn" class="text-[11px] font-bold text-brand-600 hover:text-brand-700 flex items-center gap-1 bg-brand-50 hover:bg-brand-100 px-2 py-0.5 rounded-md transition">
+                                    <i data-lucide="scissors" class="w-3 h-3"></i>
+                                    <span>Persingkat Link</span>
+                                </button>
+                                <a id="modal-open-newtab-link" href="#" target="_blank" rel="noopener" class="text-[11px] font-semibold text-emerald-700 hover:underline flex items-center gap-1">
+                                    <span>Tes Buka</span>
+                                    <i data-lucide="external-link" class="w-3 h-3"></i>
+                                </a>
+                            </div>
                         </div>
                         <input type="text" id="modal-share-url-input" readonly class="w-full px-3 py-2 rounded-lg bg-slate-50 border border-slate-200 text-[11px] font-mono text-slate-700 select-all outline-none">
                     </div>
@@ -911,6 +917,7 @@
 
         // State Mode Online (Buku Kas Bersama)
         let activeRoom = null; // { code, name, ownerId, permission, isPortable }
+        let currentShareUrl = '';
         let recentRooms = [];
         let unsubPrivateTx = null;
         let unsubPrivateSettings = null;
@@ -918,47 +925,316 @@
         let unsubRoomTx = null;
 
         // ==========================================
-        // 1. PORTABLE LINK & ROOM HELPERS
+        // 1. PORTABLE LINK (KOMPRESI RINGKAS) & ROOM HELPERS
         // ==========================================
-        function getRoomShareUrl(code) {
-            try {
-                const baseUrl = `${window.location.origin}${window.location.pathname}`;
-                const url = new URL(baseUrl);
-                url.searchParams.set('room', code);
+        function bytesToBase64Url(bytes) {
+            let binStr = '';
+            for (let i = 0; i < bytes.length; i++) {
+                binStr += String.fromCharCode(bytes[i]);
+            }
+            return btoa(binStr).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+        }
 
-                // Jika berjalan tanpa Cloud Server (misal di GitHub Pages tanpa Firebase),
-                // sematkan paket data terkompresi di query parameter (?d=...) agar aman saat dikirim via WhatsApp/chat
-                if (!isCloudConnected && activeRoom) {
-                    let txSlice = transactions.slice(-120);
-                    let encoded = '';
-                    while (txSlice.length >= 0) {
-                        const payload = {
-                            c: activeRoom.code,
-                            n: activeRoom.name,
-                            p: activeRoom.permission || 'readonly',
-                            cat: categories,
-                            tx: txSlice.map(t => ({
-                                i: t.id,
-                                t: t.type === 'income' ? 1 : 0,
-                                a: Number(t.amount) || 0,
-                                d: t.date,
-                                c: t.category,
-                                m: t.method || 'Tunai',
-                                n: t.note,
-                                ts: t.createdAt || Date.now()
-                            }))
-                        };
-                        encoded = encodePortablePayload(payload);
-                        if (encoded.length <= 5500 || txSlice.length === 0) break;
-                        txSlice = txSlice.slice(Math.ceil(txSlice.length * 0.25));
-                    }
-                    if (encoded) {
-                        url.searchParams.set('d', encoded);
-                    }
+        function base64UrlToBytes(b64url) {
+            let b64 = String(b64url || '').replace(/-/g, '+').replace(/_/g, '/');
+            while (b64.length % 4) b64 += '=';
+            const binStr = atob(b64);
+            const bytes = new Uint8Array(binStr.length);
+            for (let i = 0; i < binStr.length; i++) {
+                bytes[i] = binStr.charCodeAt(i);
+            }
+            return bytes;
+        }
+
+        async function compressTextForUrl(str) {
+            const rawBytes = new TextEncoder().encode(str);
+            if (typeof CompressionStream !== 'undefined') {
+                try {
+                    const cs = new CompressionStream('deflate-raw');
+                    const writer = cs.writable.getWriter();
+                    writer.write(rawBytes);
+                    writer.close();
+                    const compressedBuf = await new Response(cs.readable).arrayBuffer();
+                    return '1' + bytesToBase64Url(new Uint8Array(compressedBuf));
+                } catch (e) {
+                    // Fallback jika gagal kompresi
                 }
+            }
+            return '0' + bytesToBase64Url(rawBytes);
+        }
+
+        async function decompressTextFromUrl(encoded) {
+            if (!encoded || encoded.length < 2) return null;
+            const mode = encoded[0];
+            const bytes = base64UrlToBytes(encoded.slice(1));
+            if (mode === '1' && typeof DecompressionStream !== 'undefined') {
+                const ds = new DecompressionStream('deflate-raw');
+                const writer = ds.writable.getWriter();
+                writer.write(bytes);
+                writer.close();
+                const rawBuf = await new Response(ds.readable).arrayBuffer();
+                return new TextDecoder().decode(rawBuf);
+            }
+            return new TextDecoder().decode(bytes);
+        }
+
+        function buildCompactPayloadObject(txList) {
+            const catNames = [];
+            const catColors = [];
+            const catIcons = [];
+            const methodNames = [];
+
+            const getCatIdx = (type, name) => {
+                const cleanName = String(name || 'Lainnya');
+                let idx = catNames.indexOf(cleanName);
+                if (idx === -1) {
+                    const meta = getCategoryMeta(type, cleanName);
+                    idx = catNames.length;
+                    catNames.push(cleanName);
+                    catColors.push(meta.color || '#64748b');
+                    catIcons.push(meta.icon || '📌');
+                }
+                return idx;
+            };
+
+            const getMethodIdx = (m) => {
+                const cleanM = String(m || 'Tunai');
+                let idx = methodNames.indexOf(cleanM);
+                if (idx === -1) {
+                    idx = methodNames.length;
+                    methodNames.push(cleanM);
+                }
+                return idx;
+            };
+
+            // Gunakan tanggal transaksi pertama sebagai patokan selisih hari agar jauh lebih hemat karakter
+            const validDates = txList.map(t => t.date).filter(d => /^\d{4}-\d{2}-\d{2}$/.test(d)).sort();
+            const baseDate = validDates[0] || getTodayISO();
+            const baseMs = Date.parse(baseDate + 'T00:00:00Z') || 0;
+
+            const compactTx = txList.map(t => {
+                const txMs = Date.parse((t.date || baseDate) + 'T00:00:00Z');
+                const dayDiff = Number.isFinite(txMs) ? Math.round((txMs - baseMs) / 86400000) : 0;
+                return [
+                    t.type === 'income' ? 1 : 0,
+                    Number(t.amount) || 0,
+                    dayDiff,
+                    getCatIdx(t.type, t.category),
+                    getMethodIdx(t.method),
+                    String(t.note || '')
+                ];
+            });
+
+            return [
+                activeRoom.code,
+                activeRoom.name,
+                activeRoom.permission === 'collab' ? 1 : 0,
+                baseDate,
+                catNames,
+                catColors,
+                catIcons,
+                methodNames,
+                compactTx
+            ];
+        }
+
+        async function buildCompactShareUrl(code) {
+            const baseUrl = `${window.location.origin}${window.location.pathname}`;
+            const url = new URL(baseUrl);
+
+            if (isCloudConnected || !activeRoom) {
+                url.searchParams.set('room', code);
                 return url.toString();
+            }
+
+            let txSlice = transactions.slice(-150);
+            let encoded = '';
+            while (txSlice.length >= 0) {
+                const compactArr = buildCompactPayloadObject(txSlice);
+                encoded = await compressTextForUrl(JSON.stringify(compactArr));
+                if (encoded.length <= 2500 || txSlice.length === 0) break;
+                txSlice = txSlice.slice(Math.ceil(txSlice.length * 0.25));
+            }
+
+            if (encoded) {
+                url.searchParams.set('z', encoded);
+            } else {
+                url.searchParams.set('room', code);
+            }
+            return url.toString();
+        }
+
+        async function refreshShareUrl(updateAddressBar = false) {
+            if (!activeRoom) {
+                currentShareUrl = '';
+                return '';
+            }
+            const url = await buildCompactShareUrl(activeRoom.code);
+            currentShareUrl = url;
+
+            const shareUrlInput = document.getElementById('modal-share-url-input');
+            const openNewTabLink = document.getElementById('modal-open-newtab-link');
+            if (shareUrlInput) shareUrlInput.value = url;
+            if (openNewTabLink) openNewTabLink.href = url;
+
+            if (updateAddressBar && !isCloudConnected) {
+                try {
+                    window.history.replaceState({}, '', url);
+                } catch (e) {
+                    // Abaikan jika history dibatasi
+                }
+            }
+            return url;
+        }
+
+        async function decodeCompactPortablePayload(zParam) {
+            try {
+                const jsonStr = await decompressTextFromUrl(zParam);
+                if (!jsonStr) return null;
+                const arr = JSON.parse(jsonStr);
+                if (!Array.isArray(arr) || arr.length < 9) return null;
+
+                const [code, name, permFlag, baseDate, catNames, catColors, catIcons, methodNames, compactTx] = arr;
+                const baseMs = Date.parse((baseDate || getTodayISO()) + 'T00:00:00Z') || Date.now();
+
+                const rebuiltCats = { masuk: [], keluar: [] };
+                const rebuiltTx = (compactTx || []).map((row, idx) => {
+                    const isInc = row[0] === 1;
+                    const amount = Number(row[1]) || 0;
+                    const dayDiff = Number(row[2]) || 0;
+                    const catIdx = Number(row[3]) || 0;
+                    const methodIdx = Number(row[4]) || 0;
+                    const note = String(row[5] || '');
+
+                    const dObj = new Date(baseMs + dayDiff * 86400000);
+                    const dateIso = !isNaN(dObj.getTime()) ? dObj.toISOString().split('T')[0] : getTodayISO();
+                    const catName = catNames[catIdx] || 'Lainnya';
+                    const catColor = catColors[catIdx] || (isInc ? '#10b981' : '#f43f5e');
+                    const catIcon = catIcons[catIdx] || (isInc ? '💰' : '📌');
+                    const method = methodNames[methodIdx] || 'Tunai';
+
+                    const targetList = isInc ? rebuiltCats.masuk : rebuiltCats.keluar;
+                    if (!targetList.some(c => c.name === catName)) {
+                        targetList.push({
+                            id: `cat_z_${idx}_${catIdx}`,
+                            name: catName,
+                            color: catColor,
+                            icon: catIcon
+                        });
+                    }
+
+                    return {
+                        id: `tx_z_${idx}`,
+                        type: isInc ? 'income' : 'expense',
+                        amount,
+                        date: dateIso,
+                        category: catName,
+                        method,
+                        note,
+                        createdAt: idx + 1
+                    };
+                });
+
+                if (rebuiltCats.masuk.length === 0) rebuiltCats.masuk = JSON.parse(JSON.stringify(DEFAULT_CATEGORIES.masuk));
+                if (rebuiltCats.keluar.length === 0) rebuiltCats.keluar = JSON.parse(JSON.stringify(DEFAULT_CATEGORIES.keluar));
+
+                return {
+                    code: String(code || generateRoomCode()).toUpperCase(),
+                    name: String(name || 'Buku Kas Online'),
+                    permission: permFlag === 1 ? 'collab' : 'readonly',
+                    categories: rebuiltCats,
+                    transactions: rebuiltTx
+                };
             } catch (e) {
-                return `${window.location.origin}${window.location.pathname}?room=${encodeURIComponent(code)}`;
+                return null;
+            }
+        }
+
+        function decodeLegacyBase64Payload(encoded) {
+            try {
+                const bytes = base64UrlToBytes(encoded);
+                const jsonStr = new TextDecoder().decode(bytes);
+                return JSON.parse(jsonStr);
+            } catch (e) {
+                return null;
+            }
+        }
+
+        function shortenUrlViaJsonp(longUrl) {
+            return new Promise((resolve, reject) => {
+                const cbName = `kaskuShortenCb_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+                const script = document.createElement('script');
+                const timer = setTimeout(() => {
+                    cleanup();
+                    reject(new Error('Timeout'));
+                }, 7000);
+
+                const cleanup = () => {
+                    clearTimeout(timer);
+                    delete window[cbName];
+                    if (script.parentNode) script.parentNode.removeChild(script);
+                };
+
+                window[cbName] = (res) => {
+                    cleanup();
+                    if (res && res.shorturl) resolve(res.shorturl);
+                    else reject(new Error(res?.errormessage || 'Gagal mempersingkat'));
+                };
+
+                script.onerror = () => {
+                    cleanup();
+                    reject(new Error('Network error'));
+                };
+
+                script.src = `https://is.gd/create.php?format=json&callback=${cbName}&url=${encodeURIComponent(longUrl)}`;
+                document.body.appendChild(script);
+            });
+        }
+
+        async function shortenCurrentShareUrl() {
+            if (!activeRoom) return;
+            const btn = document.getElementById('modal-shorten-link-btn');
+            const input = document.getElementById('modal-share-url-input');
+            const openLink = document.getElementById('modal-open-newtab-link');
+
+            const longUrl = currentShareUrl || await refreshShareUrl(false);
+            if (!longUrl.startsWith('http://') && !longUrl.startsWith('https://')) {
+                showToast('Fitur persingkat link hanya aktif saat aplikasi dibuka melalui alamat web (HTTPS).', 'error');
+                return;
+            }
+
+            const origHtml = btn.innerHTML;
+            btn.disabled = true;
+            btn.innerHTML = '<span>Memproses...</span>';
+
+            try {
+                const shortUrl = await shortenUrlViaJsonp(longUrl);
+                currentShareUrl = shortUrl;
+                if (input) input.value = shortUrl;
+                if (openLink) openLink.href = shortUrl;
+                copyTextToClipboard(shortUrl, `Link berhasil dipersingkat & disalin: ${shortUrl}`);
+            } catch (err) {
+                // Fallback ke TinyURL API jika is.gd diblokir
+                try {
+                    const resp = await fetch(`https://tinyurl.com/api-create.php?url=${encodeURIComponent(longUrl)}`);
+                    if (resp.ok) {
+                        const tiny = (await resp.text()).trim();
+                        if (tiny.startsWith('http')) {
+                            currentShareUrl = tiny;
+                            if (input) input.value = tiny;
+                            if (openLink) openLink.href = tiny;
+                            copyTextToClipboard(tiny, `Link berhasil dipersingkat & disalin: ${tiny}`);
+                            return;
+                        }
+                    }
+                } catch (e2) {
+                    // Abaikan
+                }
+                showToast('Layanan penyingkat link sedang sibuk. Link ringkas standar tetap siap disalin.', 'info');
+            } finally {
+                btn.disabled = false;
+                btn.innerHTML = origHtml;
+                if (window.lucide) lucide.createIcons();
             }
         }
 
@@ -1063,13 +1339,13 @@
                     firebaseConfig = null;
                 }
             }
-
-            // Cek parameter URL ?room=..., ?d=..., atau #data=... sejak awal
+            // Cek parameter URL ?room=..., ?z=..., ?d=..., atau #data=... sejak awal
             const urlParams = new URLSearchParams(window.location.search);
             const sharedRoomCode = urlParams.get('room');
+            const sharedCompactData = urlParams.get('z');
             const sharedQueryData = urlParams.get('d');
             const hashStr = window.location.hash || '';
-            const hasPortableData = Boolean(sharedQueryData) || hashStr.includes('data=');
+            const hasPortableData = Boolean(sharedCompactData) || Boolean(sharedQueryData) || hashStr.includes('data=');
 
             if (!firebaseConfig || !firebaseConfig.projectId) {
                 isCloudConnected = false;
@@ -1264,14 +1540,8 @@
                 transactions = currentTxSnapshot;
                 categories = currentCatSnapshot;
                 saveLocalRoomSnapshot();
+                await refreshShareUrl(true);
                 saveRecentRoom(activeRoom);
-
-                try {
-                    const shareUrl = getRoomShareUrl(code);
-                    window.history.replaceState({}, '', shareUrl);
-                } catch (e) {
-                    // Abaikan jika history dibatasi
-                }
 
                 renderCategorySelectOptions();
                 renderFilterCategoryOptions();
@@ -1281,7 +1551,7 @@
 
                 document.getElementById('online-modal').classList.add('hidden');
                 document.getElementById('online-modal').classList.remove('flex');
-                showToast(`Mode Online aktif (${code})! Klik "Salin Link Publik" untuk membagikan.`);
+                showToast(`Mode Online aktif (${code})! Link ringkas siap disalin.`);
                 return;
             }
 
@@ -1318,28 +1588,29 @@
         async function joinOnlineRoom(rawInput, silentOnError = false) {
             const rawStr = String(rawInput || '').trim();
             let code = rawStr;
-            let portableEncoded = '';
+            let compactZ = '';
+            let legacyEncoded = '';
 
-            // Ekstrak data portable baik dari query (?d=...) maupun hash (#data=...)
-            if (rawStr.includes('?d=') || rawStr.includes('&d=')) {
-                const matchD = rawStr.match(/[?&]d=([^&#]+)/);
-                if (matchD) portableEncoded = decodeURIComponent(matchD[1]);
+            // 1. Ekstrak format baru terkompresi (?z=...)
+            if (rawStr.includes('?z=') || rawStr.includes('&z=')) {
+                const matchZ = rawStr.match(/[?&]z=([^&#]+)/);
+                if (matchZ) compactZ = decodeURIComponent(matchZ[1]);
             }
-            if (!portableEncoded && rawStr.includes('#data=')) {
+
+            // 2. Ekstrak format lama (?d=... atau #data=...) untuk kompatibilitas
+            if (!compactZ && (rawStr.includes('?d=') || rawStr.includes('&d='))) {
+                const matchD = rawStr.match(/[?&]d=([^&#]+)/);
+                if (matchD) legacyEncoded = decodeURIComponent(matchD[1]);
+            }
+            if (!compactZ && !legacyEncoded && rawStr.includes('#data=')) {
                 const hashPart = rawStr.split('#data=')[1] || '';
-                portableEncoded = decodeURIComponent(hashPart.split('&')[0]);
+                legacyEncoded = decodeURIComponent(hashPart.split('&')[0]);
             }
 
             if (code.includes('room=')) {
                 try {
                     const u = new URL(code);
                     code = u.searchParams.get('room') || code;
-                    if (!portableEncoded && u.searchParams.get('d')) {
-                        portableEncoded = u.searchParams.get('d');
-                    }
-                    if (!portableEncoded && u.hash && u.hash.includes('data=')) {
-                        portableEncoded = u.hash.split('data=')[1].split('&')[0];
-                    }
                 } catch (e) {
                     const match = code.match(/[?&]room=([^&#]+)/);
                     if (match) code = decodeURIComponent(match[1]);
@@ -1347,9 +1618,42 @@
             }
             code = code.split('#')[0].split('?')[0].toUpperCase();
 
-            // 1. Jika tautan membawa paket data Portable Link (?d=... atau #data=...)
-            if (portableEncoded) {
-                const decoded = decodePortablePayload(portableEncoded);
+            // Jika tautan memakai format terkompresi baru (?z=...)
+            if (compactZ) {
+                const decodedZ = await decodeCompactPortablePayload(compactZ);
+                if (decodedZ) {
+                    cleanupSubscriptions();
+                    const localExisting = loadLocalRoomSnapshot(decodedZ.code);
+                    activeRoom = {
+                        code: decodedZ.code,
+                        name: decodedZ.name,
+                        ownerId: localExisting?.room?.ownerId || 'shared_link_owner',
+                        permission: decodedZ.permission,
+                        isPortable: true
+                    };
+                    categories = decodedZ.categories;
+                    transactions = decodedZ.transactions;
+
+                    await refreshShareUrl(false);
+                    saveRecentRoom(activeRoom);
+                    renderCategorySelectOptions();
+                    renderFilterCategoryOptions();
+                    renderCategoryModalList();
+                    updateOnlineModeUI();
+                    renderAll();
+
+                    document.getElementById('online-modal').classList.add('hidden');
+                    document.getElementById('online-modal').classList.remove('flex');
+                    if (!silentOnError) {
+                        showToast(`Membuka Buku Kas Online: ${activeRoom.name}`);
+                    }
+                    return;
+                }
+            }
+
+            // Jika tautan memakai format lama (?d=... atau #data=...)
+            if (legacyEncoded) {
+                const decoded = decodeLegacyBase64Payload(legacyEncoded);
                 if (decoded && Array.isArray(decoded.tx)) {
                     cleanupSubscriptions();
                     const roomCode = (decoded.c || code || generateRoomCode()).toUpperCase();
@@ -1378,6 +1682,7 @@
                         createdAt: Number(item.ts) || idx
                     }));
 
+                    await refreshShareUrl(false);
                     saveRecentRoom(activeRoom);
                     renderCategorySelectOptions();
                     renderFilterCategoryOptions();
@@ -1394,7 +1699,7 @@
                 }
             }
 
-            // 2. Jika tidak ada Cloud Server, cek penyimpanan ruang lokal di perangkat ini
+            // Cek penyimpanan ruang lokal di perangkat ini jika tanpa Cloud Server
             if (!isCloudConnected || !db || !currentUser) {
                 const localSnap = loadLocalRoomSnapshot(code);
                 if (localSnap && localSnap.room) {
@@ -1402,6 +1707,7 @@
                     if (localSnap.categories) categories = localSnap.categories;
                     if (Array.isArray(localSnap.transactions)) transactions = localSnap.transactions;
 
+                    await refreshShareUrl(false);
                     renderCategorySelectOptions();
                     renderFilterCategoryOptions();
                     renderCategoryModalList();
@@ -1414,7 +1720,7 @@
                         showToast(`Membuka Ruang Kas: ${activeRoom.name}`);
                     }
                 } else if (!silentOnError) {
-                    showToast('Untuk membuka buku kas dari perangkat lain tanpa server cloud, tempelkan Link Publik lengkapnya (bukan hanya kode pendek).', 'error');
+                    showToast('Untuk membuka buku kas dari perangkat lain, tempelkan Link Publik lengkapnya.', 'error');
                 }
                 return;
             }
@@ -1501,10 +1807,12 @@
         function leaveOnlineRoom() {
             cleanupSubscriptions();
             activeRoom = null;
+            currentShareUrl = '';
 
             try {
                 const url = new URL(window.location.href);
                 url.searchParams.delete('room');
+                url.searchParams.delete('z');
                 url.searchParams.delete('d');
                 url.hash = '';
                 window.history.replaceState({}, '', url.toString());
@@ -1533,8 +1841,9 @@
             if (!isCloudConnected || !db || !currentUser) {
                 activeRoom.permission = newPermission;
                 saveLocalRoomSnapshot();
+                await refreshShareUrl(true);
                 updateOnlineModeUI();
-                showToast('Izin akses diperbarui. Salin ulang Link Publik untuk membagikan perubahan.');
+                showToast('Izin akses diperbarui. Link publik ikut diperbarui.');
                 return;
             }
 
@@ -1590,11 +1899,7 @@
                 document.getElementById('modal-room-code-text').textContent = activeRoom.code;
                 createRoomHeading.textContent = 'Buat Ruang Kas Online Baru Lainnya';
 
-                const shareUrl = getRoomShareUrl(activeRoom.code);
-                const shareUrlInput = document.getElementById('modal-share-url-input');
-                const openNewTabLink = document.getElementById('modal-open-newtab-link');
-                if (shareUrlInput) shareUrlInput.value = shareUrl;
-                if (openNewTabLink) openNewTabLink.href = shareUrl;
+                refreshShareUrl(false);
 
                 if (isOwner) {
                     ownerPermBox.classList.remove('hidden');
@@ -1639,7 +1944,7 @@
                 filtered.unshift({
                     code: room.code,
                     name: room.name || room.code,
-                    url: getRoomShareUrl(room.code),
+                    url: currentShareUrl || `${window.location.origin}${window.location.pathname}?room=${encodeURIComponent(room.code)}`,
                     updatedAt: Date.now()
                 });
                 recentRooms = filtered.slice(0, 5);
@@ -2231,11 +2536,7 @@
 
             if (activeRoom) {
                 saveLocalRoomSnapshot();
-                const shareUrl = getRoomShareUrl(activeRoom.code);
-                const shareUrlInput = document.getElementById('modal-share-url-input');
-                const openNewTabLink = document.getElementById('modal-open-newtab-link');
-                if (shareUrlInput) shareUrlInput.value = shareUrl;
-                if (openNewTabLink) openNewTabLink.href = shareUrl;
+                refreshShareUrl(true);
             }
         }
 
@@ -3052,14 +3353,15 @@
             };
             const copyCurrentShareLink = () => {
                 if (!activeRoom) return;
-                const link = getRoomShareUrl(activeRoom.code);
-                copyTextToClipboard(link, 'Link Publik berhasil disalin! Siap dibagikan ke orang lain.');
+                const link = currentShareUrl || document.getElementById('modal-share-url-input')?.value || `${window.location.origin}${window.location.pathname}?room=${encodeURIComponent(activeRoom.code)}`;
+                copyTextToClipboard(link, 'Link Publik ringkas berhasil disalin! Siap dibagikan.');
             };
 
             document.getElementById('modal-copy-code-btn').addEventListener('click', copyCurrentCode);
             document.getElementById('banner-copy-code-btn').addEventListener('click', copyCurrentCode);
             document.getElementById('modal-copy-link-btn').addEventListener('click', copyCurrentShareLink);
             document.getElementById('banner-copy-link-btn').addEventListener('click', copyCurrentShareLink);
+            document.getElementById('modal-shorten-link-btn').addEventListener('click', shortenCurrentShareUrl);
 
             document.getElementById('leave-online-mode-btn').addEventListener('click', () => {
                 leaveOnlineRoom();
